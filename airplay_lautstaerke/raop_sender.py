@@ -11,7 +11,7 @@ jeden Block genau zu diesem Zeitpunkt abspielt. Zeitbasis für den Yamaha ist di
 Folgt der Apple TV einer neuen Zeitbasis (Live-TV, Sprünge), wird sofort neu ausgerichtet;
 kleine Abweichungen werden unhörbar (1 Frame je Paket) nachgezogen.
 """
-import os, sys, socket, struct, time, zlib, threading, random, select, array
+import os, sys, socket, struct, time, zlib, threading, random, select, array, collections
 
 RATE = 44100
 CHUNK = 352                     # Frames je RTP-Paket
@@ -74,6 +74,9 @@ class Raop:
         self.threads_running = False
         self.last_audio = 0
         self.pending = bytearray()   # Frames, die noch kein volles Paket ergeben
+        self.queue = collections.deque()   # (Sendezeit ns, Paket, erstes Paket?, ts)
+        self.qcond = threading.Condition(self.lock)
+        threading.Thread(target=self._pacer_loop, daemon=True).start()
 
     # ---------- RTSP ----------
     def _request(self, cmd, headers=None, body=None, ctype=None):
@@ -175,6 +178,7 @@ class Raop:
             self.next_ts = None
             self.backlog = {}
             self.pending = bytearray()
+            self.queue.clear()
             self.last_keepalive = time.monotonic()
             total = (self.latency_frames + LATENCY_MIN) * 1000 // RATE
             log(f"verbunden mit {YAMAHA_IP}, Yamaha-Verzögerung {total} ms")
@@ -200,6 +204,7 @@ class Raop:
             self.connected = False
             self.streaming = False
             self.next_ts = None
+            self.queue.clear()
             log("Verbindung zum Yamaha beendet")
 
     def flush(self):
@@ -213,6 +218,7 @@ class Raop:
             self.next_ts = None
             self.first = True
             self.pending = bytearray()
+            self.queue.clear()
 
     # ---------- UDP-Helfer ----------
     def _timing_loop(self):
@@ -266,7 +272,7 @@ class Raop:
                 self.disconnect()
 
     def send_sync(self, first):
-        ts = self.next_ts
+        ts = getattr(self, "sent_ts", None)
         if ts is None:
             return
         sec, frac = ns_to_ntp(ts_to_ns(ts))
@@ -313,24 +319,45 @@ class Raop:
                 self._send_packet(block)
 
     def _send_packet(self, block):
+        """Paket bauen und zum richtigen Zeitpunkt versenden lassen (wie iTunes: RTP-Zeit = jetzt)."""
         a = array.array("h")
         a.frombytes(block)
         if sys.byteorder == "little":
             a.byteswap()                                         # L16 = Big Endian
         self.seq = (self.seq + 1) & 0xffff
-        if not self.streaming:
-            self.streaming = True
-        hdr = struct.pack(">BBHII", 0x80, 0x60 | (0x80 if self.first else 0), self.seq,
+        first = self.first
+        self.first = False
+        hdr = struct.pack(">BBHII", 0x80, 0x60 | (0x80 if first else 0), self.seq,
                           self.next_ts & 0xffffffff, self.ssrc)
         pkt = hdr + a.tobytes()
-        if self.first:
-            self.send_sync(True)
-            self.first = False
-        self.audio_sock.sendto(pkt, (YAMAHA_IP, self.audio_port))
         self.backlog[self.seq] = pkt
         if len(self.backlog) > 1000:
             self.backlog.pop(next(iter(self.backlog)))
+        self.queue.append((ts_to_ns(self.next_ts), pkt, first, self.next_ts))
+        self.qcond.notify()
         self.next_ts += CHUNK
+
+    def _pacer_loop(self):
+        while True:
+            with self.lock:
+                while not self.queue:
+                    self.qcond.wait(0.5)
+                send_at, pkt, first, ts = self.queue[0]
+                wait = (send_at - now_ns()) / 1e9
+                if wait > 0:
+                    self.qcond.wait(min(wait, 0.05))
+                    continue
+                self.queue.popleft()
+                if not self.connected:
+                    continue
+                try:
+                    self.sent_ts = ts
+                    self.streaming = True
+                    if first:
+                        self.send_sync(True)
+                    self.audio_sock.sendto(pkt, (YAMAHA_IP, self.audio_port))
+                except Exception as e:
+                    log("Senden fehlgeschlagen:", e)
 
 
 def read_exact(f, n):

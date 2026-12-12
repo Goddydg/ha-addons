@@ -58,7 +58,7 @@ write_config() {
   output_rate = 44100;
   output_format = \"S16_LE\";
   output_channels = 2;
-  audio_backend_buffer_desired_length_in_seconds = 0.8;
+  audio_backend_buffer_desired_length_in_seconds = 1.2;
 };"
     MODE="zeitgenaue Weiterleitung an ${YAMAHA_IP} (Puffer ${RAOP_MS} ms, Ausgleich ${ADVANCE} s)"
   else
@@ -71,7 +71,7 @@ general = {
   name = "${NAME}";
 ${BACKEND_BLOCK}
   ignore_volume_control = "yes";
-  audio_backend_buffer_desired_length_in_seconds = 0.8;
+  audio_backend_buffer_desired_length_in_seconds = 1.2;
   audio_decoded_buffer_desired_length_in_seconds = 4.0;
   six_channel_mode = "off";
   eight_channel_mode = "off";
