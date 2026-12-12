@@ -70,6 +70,7 @@ ${PIPE_BLOCK}
 metadata = {
   enabled = "yes";
   include_cover_art = "no";
+  pipe_name = "/tmp/shairport-sync-metadata";
 };
 mqtt = {
   enabled = "yes";
@@ -90,5 +91,8 @@ diagnostics = {
 CONF
 
 echo "AirPlay-Name: ${NAME} | ${MODE} | MQTT: 127.0.0.1:${MQTT_PORT}, Topic ${TOPIC}/volume"
+if [ "$FORWARD" = "true" ] && [ -n "$YAMAHA_IP" ]; then
+  /raop_watch.sh &
+fi
 cd /
 exec /run.sh

@@ -16,6 +16,6 @@ RUN case "${BUILD_ARCH}" in \
       "https://raw.githubusercontent.com/philippe44/libraop/${LIBRAOP_REV}/bin/cliraop-linux-${RAOP_ARCH}" \
  && chmod 755 /usr/local/bin/cliraop
 
-COPY start.sh raop_start.sh raop_stop.sh /
-RUN chmod 755 /start.sh /raop_start.sh /raop_stop.sh
+COPY start.sh raop_start.sh raop_stop.sh raop_watch.sh /
+RUN chmod 755 /start.sh /raop_start.sh /raop_stop.sh /raop_watch.sh
 ENTRYPOINT ["/start.sh"]
