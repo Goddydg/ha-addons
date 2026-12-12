@@ -30,9 +30,12 @@ cat /tmp/raop.fifo > /tmp/raop2.fifo &
 echo $! > /tmp/raop_cat.pid
 
 # Beim Wiedergabestart richtet der Apple TV die Zeitbasis in den ersten Sekunden oft noch einmal neu aus.
-# Deshalb die Weiterleitung nach 5 s einmal frisch synchronisieren.
+# Deshalb die Weiterleitung nach 5 s und nach 15 s noch einmal frisch synchronisieren
+# (Live-TV wie waipu braucht dafür manchmal länger als YouTube).
 if [ "$MODUS" != "nachjustieren" ]; then
-  ( sleep 5; [ -f /tmp/raop.pid ] && /raop_start.sh nachjustieren ) &
+  echo $$ > /tmp/raop_session
+  ( sleep 5;  [ "$(cat /tmp/raop_session 2>/dev/null)" = "$$" ] && [ -f /tmp/raop.pid ] && /raop_start.sh nachjustieren ) &
+  ( sleep 15; [ "$(cat /tmp/raop_session 2>/dev/null)" = "$$" ] && [ -f /tmp/raop.pid ] && /raop_start.sh nachjustieren ) &
 fi
 
 # Protokoll klein halten
