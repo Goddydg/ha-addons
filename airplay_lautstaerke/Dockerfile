@@ -3,8 +3,8 @@ FROM mikebrady/shairport-sync:latest
 ARG BUILD_ARCH
 
 # cliraop (AirPlay-Sender aus philippe44/libraop) ist für glibc gebaut -> Kompatibilitätsschicht
-RUN apk add --no-cache gcompat libstdc++ libatomic libgcc \
- || (apk update && apk add --no-cache gcompat libstdc++ libatomic libgcc)
+RUN apk add --no-cache gcompat libstdc++ libatomic libgcc mosquitto-clients \
+ || (apk update && apk add --no-cache gcompat libstdc++ libatomic libgcc mosquitto-clients)
 
 ARG LIBRAOP_REV=cf7da9e912f5f0de46886a1bf9f27121eda1dbc1
 RUN case "${BUILD_ARCH}" in \
@@ -16,6 +16,6 @@ RUN case "${BUILD_ARCH}" in \
       "https://raw.githubusercontent.com/philippe44/libraop/${LIBRAOP_REV}/bin/cliraop-linux-${RAOP_ARCH}" \
  && chmod 755 /usr/local/bin/cliraop
 
-COPY start.sh raop_start.sh raop_stop.sh raop_watch.sh /
-RUN chmod 755 /start.sh /raop_start.sh /raop_stop.sh /raop_watch.sh
+COPY start.sh raop_start.sh raop_stop.sh raop_watch.sh versatz_listener.sh /
+RUN chmod 755 /start.sh /raop_start.sh /raop_stop.sh /raop_watch.sh /versatz_listener.sh
 ENTRYPOINT ["/start.sh"]

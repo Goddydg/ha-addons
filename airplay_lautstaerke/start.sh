@@ -1,6 +1,7 @@
 #!/bin/sh
 # Startet Shairport Sync als AirPlay-2-Lautsprecher. Der Ton geht per AirPlay (cliraop) an den Yamaha,
 # die Lautstärke wird per MQTT an Home Assistant gemeldet.
+# Der Versatz (Ton vorziehen) lässt sich live per MQTT ändern: <topic>/versatz/set
 set -e
 
 OPTS=/data/options.json
@@ -12,8 +13,17 @@ TOPIC="$(json_str mqtt_topic "$OPTS")";             [ -n "$TOPIC" ] || TOPIC="ku
 FORWARD="$(json_raw weiterleitung "$OPTS")";        [ -n "$FORWARD" ] || FORWARD=true
 YAMAHA_IP="$(json_str yamaha_ip "$OPTS")"
 RAOP_MS="$(json_raw weiterleitung_latenz_ms "$OPTS")"; [ -n "$RAOP_MS" ] || RAOP_MS=1000
-ADVANCE="$(json_raw ton_vorziehen_sekunden "$OPTS")";  [ -n "$ADVANCE" ] || ADVANCE=1.0
+OPT_ADVANCE="$(json_raw ton_vorziehen_sekunden "$OPTS")"; [ -n "$OPT_ADVANCE" ] || OPT_ADVANCE=1.0
 VERBOSE="$(json_raw protokoll_ausfuehrlich "$OPTS")"
+
+# Versatz: zuletzt per Schieberegler gesetzter Wert hat Vorrang vor der Option.
+# Wird die Option geändert, gilt wieder die Option.
+if [ -f /data/versatz ] && [ "$(cat /data/versatz_option 2>/dev/null)" = "$OPT_ADVANCE" ]; then
+  :
+else
+  echo "$OPT_ADVANCE" > /data/versatz
+  echo "$OPT_ADVANCE" > /data/versatz_option
+fi
 
 # MQTT-Zugangsdaten vom Supervisor holen (Mosquitto-App)
 SVC=/tmp/mqtt.json
@@ -27,13 +37,31 @@ if [ -z "$MQTT_USER" ]; then
   echo "FEHLER: Keine MQTT-Zugangsdaten vom Supervisor erhalten. Läuft die Mosquitto-App?"
   exit 1
 fi
+cat > /tmp/mqtt.env <<ENV
+MQTT_PORT=${MQTT_PORT}
+MQTT_USER='${MQTT_USER}'
+MQTT_PASS='${MQTT_PASS}'
+TOPIC='${TOPIC}'
+ENV
 
 LOGV=0; [ "$VERBOSE" = "true" ] && LOGV=1
+FWD=0; [ "$FORWARD" = "true" ] && [ -n "$YAMAHA_IP" ] && FWD=1
 
-if [ "$FORWARD" = "true" ] && [ -n "$YAMAHA_IP" ]; then
-  BACKEND_BLOCK="  output_backend = \"pipe\";
+if [ "$FWD" = 1 ]; then
+  RAOP_FRAMES=$(( RAOP_MS * 441 / 10 ))
+  cat > /tmp/raop.env <<ENV
+YAMAHA_IP=${YAMAHA_IP}
+RAOP_FRAMES=${RAOP_FRAMES}
+RAOP_DEBUG=$(( LOGV * 2 ))
+ENV
+fi
+
+write_config() {
+  ADVANCE="$(cat /data/versatz)"
+  if [ "$FWD" = 1 ]; then
+    BACKEND_BLOCK="  output_backend = \"pipe\";
   audio_backend_latency_offset_in_seconds = -${ADVANCE};"
-  PIPE_BLOCK="pipe = {
+    PIPE_BLOCK="pipe = {
   name = \"/tmp/raop.fifo\";
   output_rate = 44100;
   output_format = \"S16_LE\";
@@ -45,20 +73,13 @@ sessioncontrol = {
   run_this_after_play_ends = \"/raop_stop.sh\";
   wait_for_completion = \"no\";
 };"
-  RAOP_FRAMES=$(( RAOP_MS * 441 / 10 ))
-  cat > /tmp/raop.env <<ENV
-YAMAHA_IP=${YAMAHA_IP}
-RAOP_FRAMES=${RAOP_FRAMES}
-RAOP_DEBUG=$(( LOGV * 2 ))
-ENV
-  MODE="Weiterleitung an ${YAMAHA_IP} (Latenz ${RAOP_MS} ms, Ton ${ADVANCE} s vorgezogen)"
-else
-  BACKEND_BLOCK="  output_backend = \"dummy\";"
-  PIPE_BLOCK=""
-  MODE="nur Lautstärke (keine Tonausgabe)"
-fi
-
-cat > /etc/shairport-sync.conf <<CONF
+    MODE="Weiterleitung an ${YAMAHA_IP} (Latenz ${RAOP_MS} ms, Ton ${ADVANCE} s vorgezogen)"
+  else
+    BACKEND_BLOCK="  output_backend = \"dummy\";"
+    PIPE_BLOCK=""
+    MODE="nur Lautstärke (keine Tonausgabe)"
+  fi
+  cat > /etc/shairport-sync.conf <<CONF
 general = {
   name = "${NAME}";
 ${BACKEND_BLOCK}
@@ -89,10 +110,29 @@ diagnostics = {
   log_verbosity = ${LOGV};
 };
 CONF
+  echo "AirPlay-Name: ${NAME} | ${MODE} | MQTT: 127.0.0.1:${MQTT_PORT}, Topic ${TOPIC}"
+}
 
-echo "AirPlay-Name: ${NAME} | ${MODE} | MQTT: 127.0.0.1:${MQTT_PORT}, Topic ${TOPIC}/volume"
-if [ "$FORWARD" = "true" ] && [ -n "$YAMAHA_IP" ]; then
-  /raop_watch.sh &
-fi
+# Hintergrunddienste einmalig starten (wie run.sh des Shairport-Sync-Images)
+rm -rf /run/dbus/dbus.pid /run/avahi-daemon/pid
+dbus-uuidgen --ensure
+dbus-daemon --system
+avahi-daemon --daemonize --no-chroot
+echo "Starte NQPTP"
+(/usr/local/bin/nqptp > /dev/null 2>&1) &
+while [ ! -f /var/run/avahi-daemon/pid ]; do sleep 1; done
+
+[ "$FWD" = 1 ] && /raop_watch.sh &
+/versatz_listener.sh &
+
+set +e
 cd /
-exec /run.sh
+while true; do
+  write_config
+  /usr/local/bin/shairport-sync &
+  echo $! > /tmp/sps.pid
+  wait $!
+  /raop_stop.sh
+  echo "Shairport Sync wird neu gestartet"
+  sleep 1
+done
