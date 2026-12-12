@@ -77,6 +77,8 @@ class Raop:
 
     # ---------- RTSP ----------
     def _request(self, cmd, headers=None, body=None, ctype=None):
+        self.step = cmd
+        dbg("->", cmd)
         self.cseq += 1
         lines = [f"{cmd} {self.url} RTSP/1.0"]
         for k, v in (headers or {}).items():
@@ -119,11 +121,11 @@ class Raop:
 
     def connect(self):
         with self.lock:
-            self.rtsp = socket.create_connection((YAMAHA_IP, YAMAHA_PORT), timeout=5)
+            self.rtsp = socket.create_connection((YAMAHA_IP, YAMAHA_PORT), timeout=15)
             local_ip = self.rtsp.getsockname()[0]
             sid = str(random.randint(1000000000, 4000000000))
             self.client_instance = "%016x" % random.getrandbits(64)
-            self.url = f"rtsp://{local_ip}/{sid}"
+            self.url = f"rtsp://{YAMAHA_IP}/{sid}"
             self.cseq = 0
             self.session = None
 
@@ -131,6 +133,11 @@ class Raop:
             self.time_sock = self._udp()
             self.ctrl_sock = self._udp()
             self.audio_sock = self._udp()
+            if not self.threads_running:
+                self.threads_running = True
+                threading.Thread(target=self._timing_loop, daemon=True).start()
+                threading.Thread(target=self._control_loop, daemon=True).start()
+                threading.Thread(target=self._sync_loop, daemon=True).start()
 
             sdp = ("v=0\r\n"
                    f"o=iTunes {sid} 0 IN IP4 {local_ip}\r\n"
@@ -169,11 +176,6 @@ class Raop:
             self.backlog = {}
             self.pending = bytearray()
             self.last_keepalive = time.monotonic()
-            if not self.threads_running:
-                self.threads_running = True
-                threading.Thread(target=self._timing_loop, daemon=True).start()
-                threading.Thread(target=self._control_loop, daemon=True).start()
-                threading.Thread(target=self._sync_loop, daemon=True).start()
             total = (self.latency_frames + LATENCY_MIN) * 1000 // RATE
             log(f"verbunden mit {YAMAHA_IP}, Yamaha-Verzögerung {total} ms")
 
@@ -396,7 +398,7 @@ def main():
                 try:
                     raop.audio(payload, play if flags & 0x1 else None)
                 except Exception as e:
-                    log("Fehler beim Senden:", e)
+                    log(f"Fehler beim Senden ({getattr(raop, 'step', '?')}):", e)
                     raop.disconnect()
         time.sleep(0.2)
 
