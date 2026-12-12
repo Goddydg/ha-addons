@@ -134,5 +134,6 @@ while true; do
   wait $!
   /raop_stop.sh
   echo "Shairport Sync wird neu gestartet"
-  sleep 1
+  # warten, bis die alte AirPlay-Anmeldung im Netz verschwunden ist (sonst taucht "Name (2)" auf)
+  sleep 6
 done

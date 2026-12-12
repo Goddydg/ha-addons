@@ -20,7 +20,7 @@ while true; do
     echo "$val" > /data/versatz
     echo "Neuer Versatz: ${val} s"
     pub "$val"
-    kill "$(cat /tmp/sps.pid 2>/dev/null)" 2>/dev/null
+    kill -TERM "$(cat /tmp/sps.pid 2>/dev/null)" 2>/dev/null
   done
   sleep 5
 done
