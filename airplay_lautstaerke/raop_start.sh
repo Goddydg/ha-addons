@@ -10,7 +10,7 @@
 : > /tmp/raop.log
 echo "Weiterleitung startet -> ${YAMAHA_IP}" > /proc/1/fd/1
 ( exec 3<>/tmp/raop2.fifo
-  exec /usr/local/bin/cliraop -v 100 -l "${RAOP_FRAMES}" -d 3 "${YAMAHA_IP}" - 0<&3
+  exec /usr/local/bin/cliraop -v 100 -l "${RAOP_FRAMES}" -d 2 "${YAMAHA_IP}" - 0<&3
 ) > /tmp/raop.log 2>&1 &
 echo $! > /tmp/raop.pid
 
