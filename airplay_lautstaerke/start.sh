@@ -49,7 +49,7 @@ sessioncontrol = {
   cat > /tmp/raop.env <<ENV
 YAMAHA_IP=${YAMAHA_IP}
 RAOP_FRAMES=${RAOP_FRAMES}
-RAOP_DEBUG=$(( LOGV + 2 ))
+RAOP_DEBUG=$(( LOGV * 2 ))
 ENV
   MODE="Weiterleitung an ${YAMAHA_IP} (Latenz ${RAOP_MS} ms, Ton ${ADVANCE} s vorgezogen)"
 else
