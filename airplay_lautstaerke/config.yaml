@@ -1,7 +1,7 @@
 name: AirPlay Lautstärke-Empfänger
-version: "1.0.1"
+version: "2.0.0"
 slug: airplay_lautstaerke
-description: Unsichtbarer AirPlay-2-Lautsprecher ohne Tonausgabe. Meldet die Lautstärke der Apple-TV-Fernbedienung per MQTT an Home Assistant.
+description: AirPlay-2-Lautsprecher „Küche“ für den Apple TV. Leitet den Ton per AirPlay an den Yamaha weiter und meldet die Lautstärke der Apple-Fernbedienung per MQTT an Home Assistant.
 url: https://github.com/Goddydg/ha-addons
 arch:
   - aarch64
@@ -13,8 +13,18 @@ host_network: true
 services:
   - mqtt:need
 options:
-  airplay_name: "Küche Lautstärke"
+  airplay_name: "Küche"
   mqtt_topic: "kueche_lautstaerke"
+  weiterleitung: true
+  yamaha_ip: "192.168.178.70"
+  weiterleitung_latenz_ms: 1000
+  ton_vorziehen_sekunden: 1.0
+  protokoll_ausfuehrlich: false
 schema:
   airplay_name: str
   mqtt_topic: str
+  weiterleitung: bool
+  yamaha_ip: str
+  weiterleitung_latenz_ms: int(200,5000)
+  ton_vorziehen_sekunden: float(0,3)
+  protokoll_ausfuehrlich: bool
