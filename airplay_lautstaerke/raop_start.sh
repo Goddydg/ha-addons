@@ -3,6 +3,6 @@
 . /tmp/raop.env
 /raop_stop.sh
 echo "Weiterleitung startet -> ${YAMAHA_IP}" > /proc/1/fd/1
-nohup /usr/local/bin/cliraop -l "${RAOP_FRAMES}" -d "${RAOP_DEBUG}" "${YAMAHA_IP}" /tmp/raop.fifo \
+nohup /usr/local/bin/cliraop -v 100 -l "${RAOP_FRAMES}" -d "${RAOP_DEBUG}" "${YAMAHA_IP}" /tmp/raop.fifo \
   > /proc/1/fd/1 2>&1 &
 echo $! > /tmp/raop.pid
