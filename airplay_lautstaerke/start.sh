@@ -66,6 +66,7 @@ write_config() {
   output_rate = 44100;
   output_format = \"S16_LE\";
   output_channels = 2;
+  audio_backend_buffer_desired_length_in_seconds = 0.2;
   audio_backend_latency_offset_in_seconds = -${ADVANCE};
 };
 sessioncontrol = {
@@ -84,6 +85,7 @@ general = {
   name = "${NAME}";
 ${BACKEND_BLOCK}
   ignore_volume_control = "yes";
+  audio_decoded_buffer_desired_length_in_seconds = 4.0;
   six_channel_mode = "off";
   eight_channel_mode = "off";
 };
