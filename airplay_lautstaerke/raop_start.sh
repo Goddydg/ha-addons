@@ -5,10 +5,11 @@
 #  1. cliraop verbindet sich mit dem Yamaha (liest aus einem Zwischen-FIFO)
 #  2. sobald verbunden: 0,05 s Stille als Polster, dann frischer Ton von Shairport
 . /tmp/raop.env
+MODUS="$1"
 /raop_stop.sh
 [ -p /tmp/raop2.fifo ] || mkfifo -m 666 /tmp/raop2.fifo
 : > /tmp/raop.log
-echo "Weiterleitung startet -> ${YAMAHA_IP}" > /proc/1/fd/1
+echo "Weiterleitung startet -> ${YAMAHA_IP} ${MODUS}" > /proc/1/fd/1
 ( exec 3<>/tmp/raop2.fifo
   exec /usr/local/bin/cliraop -v 100 -l "${RAOP_FRAMES}" -d 2 "${YAMAHA_IP}" - 0<&3
 ) > /tmp/raop.log 2>&1 &
@@ -27,6 +28,12 @@ grep -m1 "connected to" /tmp/raop.log > /proc/1/fd/1 2>/dev/null
 head -c 8820 /dev/zero > /tmp/raop2.fifo
 cat /tmp/raop.fifo > /tmp/raop2.fifo &
 echo $! > /tmp/raop_cat.pid
+
+# Beim Wiedergabestart richtet der Apple TV die Zeitbasis in den ersten Sekunden oft noch einmal neu aus.
+# Deshalb die Weiterleitung nach 5 s einmal frisch synchronisieren.
+if [ "$MODUS" != "nachjustieren" ]; then
+  ( sleep 5; [ -f /tmp/raop.pid ] && /raop_start.sh nachjustieren ) &
+fi
 
 # Protokoll klein halten
 ( while kill -0 "$(cat /tmp/raop.pid 2>/dev/null)" 2>/dev/null; do

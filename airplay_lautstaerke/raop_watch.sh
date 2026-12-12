@@ -8,8 +8,8 @@ while true; do
   want=""
   while IFS= read -r line; do
     case "$line" in
-      *"<code>70666c73</code>"*)   # 'pfls' = Flush
-        [ -f /tmp/raop.pid ] && /raop_start.sh
+      *"<code>70666c73</code>"*|*"<code>70646973</code>"*)   # 'pfls' = Flush, 'pdis' = Zeitsprung
+        [ -f /tmp/raop.pid ] && /raop_start.sh nachjustieren
         ;;
       *"<code>73747970</code>"*)   # 'styp' = Stream-Typ
         want="styp" ;;
