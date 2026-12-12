@@ -28,11 +28,12 @@ cat > /etc/shairport-sync.conf <<CONF
 general = {
   name = "${NAME}";
   output_backend = "dummy";
+  six_channel_mode = "off";
+  eight_channel_mode = "off";
 };
 metadata = {
   enabled = "yes";
   include_cover_art = "no";
-  cover_art_cache_directory = "";
 };
 mqtt = {
   enabled = "yes";

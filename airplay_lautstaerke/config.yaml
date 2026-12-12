@@ -1,5 +1,5 @@
 name: AirPlay Lautstärke-Empfänger
-version: "1.0.0"
+version: "1.0.1"
 slug: airplay_lautstaerke
 description: Unsichtbarer AirPlay-2-Lautsprecher ohne Tonausgabe. Meldet die Lautstärke der Apple-TV-Fernbedienung per MQTT an Home Assistant.
 url: https://github.com/Goddydg/ha-addons
