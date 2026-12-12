@@ -7,7 +7,7 @@ ARG SPS_VERSION=5.8.2
 ARG NQPTP_BRANCH=main
 ARG LIBRAOP_REV=cf7da9e912f5f0de46886a1bf9f27121eda1dbc1
 # gemeldete Ausgabe-Verzögerung in Mikrosekunden
-ARG AP2_OUTPUT_LATENCY_US=1450000
+ARG AP2_OUTPUT_LATENCY_US=100000
 
 RUN apk add --no-cache \
       build-base autoconf automake libtool pkgconf git linux-headers xxd \
