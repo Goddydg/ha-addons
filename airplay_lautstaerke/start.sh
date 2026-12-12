@@ -47,34 +47,20 @@ ENV
 LOGV=0; [ "$VERBOSE" = "true" ] && LOGV=1
 FWD=0; [ "$FORWARD" = "true" ] && [ -n "$YAMAHA_IP" ] && FWD=1
 
-if [ "$FWD" = 1 ]; then
-  RAOP_FRAMES=$(( RAOP_MS * 441 / 10 ))
-  cat > /tmp/raop.env <<ENV
-YAMAHA_IP=${YAMAHA_IP}
-RAOP_FRAMES=${RAOP_FRAMES}
-RAOP_DEBUG=$(( LOGV * 2 ))
-ENV
-fi
+export YAMAHA_IP RAOP_LATENCY_MS="$RAOP_MS" RAOP_DEBUG="$LOGV"
 
 write_config() {
   ADVANCE="$(cat /data/versatz)"
   if [ "$FWD" = 1 ]; then
-    BACKEND_BLOCK="  output_backend = \"pipe\";
-  audio_backend_latency_offset_in_seconds = -${ADVANCE};"
-    PIPE_BLOCK="pipe = {
-  name = \"/tmp/raop.fifo\";
+    BACKEND_BLOCK="  output_backend = \"blockaudio\";"
+    PIPE_BLOCK="blockaudio = {
+  name = \"/tmp/blockaudio\";
   output_rate = 44100;
   output_format = \"S16_LE\";
   output_channels = 2;
-  audio_backend_buffer_desired_length_in_seconds = 0.2;
-  audio_backend_latency_offset_in_seconds = -${ADVANCE};
-};
-sessioncontrol = {
-  run_this_before_play_begins = \"/raop_start.sh\";
-  run_this_after_play_ends = \"/raop_stop.sh\";
-  wait_for_completion = \"no\";
+  audio_backend_buffer_desired_length_in_seconds = 0.8;
 };"
-    MODE="Weiterleitung an ${YAMAHA_IP} (Latenz ${RAOP_MS} ms, Ton ${ADVANCE} s vorgezogen)"
+    MODE="zeitgenaue Weiterleitung an ${YAMAHA_IP} (Puffer ${RAOP_MS} ms, Ausgleich ${ADVANCE} s)"
   else
     BACKEND_BLOCK="  output_backend = \"dummy\";"
     PIPE_BLOCK=""
@@ -85,6 +71,7 @@ general = {
   name = "${NAME}";
 ${BACKEND_BLOCK}
   ignore_volume_control = "yes";
+  audio_backend_buffer_desired_length_in_seconds = 0.8;
   audio_decoded_buffer_desired_length_in_seconds = 4.0;
   six_channel_mode = "off";
   eight_channel_mode = "off";
@@ -124,7 +111,9 @@ echo "Starte NQPTP"
 (/usr/local/bin/nqptp > /dev/null 2>&1) &
 while [ ! -f /var/run/avahi-daemon/pid ]; do sleep 1; done
 
-[ "$FWD" = 1 ] && /raop_watch.sh &
+if [ "$FWD" = 1 ]; then
+  ( while true; do python3 -u /raop_sender.py; echo "Sender neu gestartet"; sleep 2; done ) &
+fi
 /versatz_listener.sh &
 
 set +e
@@ -134,7 +123,6 @@ while true; do
   /usr/local/bin/shairport-sync &
   echo $! > /tmp/sps.pid
   wait $!
-  /raop_stop.sh
   echo "Shairport Sync wird neu gestartet"
   # warten, bis die alte AirPlay-Anmeldung im Netz verschwunden ist (sonst taucht "Name (2)" auf)
   sleep 6

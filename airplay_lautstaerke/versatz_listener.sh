@@ -20,7 +20,7 @@ while true; do
     echo "$val" > /data/versatz
     echo "Neuer Versatz: ${val} s"
     pub "$val"
-    kill -TERM "$(cat /tmp/sps.pid 2>/dev/null)" 2>/dev/null
+    # der Sender liest den Wert laufend selbst ein – kein Neustart nötig
   done
   sleep 5
 done

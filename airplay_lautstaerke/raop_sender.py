@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""
+Zeitgenauer AirPlay-Sender für den Yamaha.
+
+Liest den "blockaudio"-Ausgang von Shairport Sync. Jeder Block trägt den genauen Zeitpunkt,
+zu dem er hörbar sein soll (Uhr: CLOCK_MONOTONIC_RAW). Dieser Sender gibt den Ton per
+AirPlay 1 (RAOP) an den Yamaha weiter und legt die RTP-Zeitstempel so, dass der Yamaha
+jeden Block genau zu diesem Zeitpunkt abspielt. Zeitbasis für den Yamaha ist dieselbe Uhr
+(der Yamaha gleicht seine Uhr über unsere Timing-Antworten ab).
+
+Folgt der Apple TV einer neuen Zeitbasis (Live-TV, Sprünge), wird sofort neu ausgerichtet;
+kleine Abweichungen werden unhörbar (1 Frame je Paket) nachgezogen.
+"""
+import os, sys, socket, struct, time, zlib, threading, random, select, array
+
+RATE = 44100
+CHUNK = 352                     # Frames je RTP-Paket
+FRAME_BYTES = 4                 # S16_LE, Stereo
+LATENCY_MIN = 11025             # AirPlay-Geräte spielen bei "latency + 11025" Frames
+FIFO = "/tmp/blockaudio"
+VERSATZ_FILE = "/data/versatz"
+
+YAMAHA_IP = os.environ.get("YAMAHA_IP", "192.168.178.70")
+YAMAHA_PORT = int(os.environ.get("YAMAHA_PORT", "5000"))
+REQ_LATENCY = int(float(os.environ.get("RAOP_LATENCY_MS", "200")) * RATE / 1000)
+DEBUG = os.environ.get("RAOP_DEBUG", "0") not in ("", "0")
+
+RESYNC_FRAMES = int(0.015 * RATE)   # ab 15 ms Abweichung: hart neu ausrichten
+TRIM_FRAMES = 2                     # ab 2 Frames: sanft nachziehen
+
+def log(*a):
+    print("[Sender]", *a, flush=True)
+
+def dbg(*a):
+    if DEBUG:
+        log(*a)
+
+def now_ns():
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+def ns_to_ntp(ns):
+    sec = ns // 1_000_000_000
+    frac = ((ns % 1_000_000_000) << 32) // 1_000_000_000
+    return sec & 0xffffffff, frac & 0xffffffff
+
+def ts_to_ns(ts):
+    return ts * 1_000_000_000 // RATE
+
+def ns_to_ts(ns):
+    return ns * RATE // 1_000_000_000
+
+def read_versatz_ns():
+    try:
+        with open(VERSATZ_FILE) as f:
+            return int(float(f.read().strip()) * 1_000_000_000)
+    except Exception:
+        return 0
+
+
+class Raop:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.connected = False
+        self.streaming = False
+        self.rtsp = None
+        self.cseq = 0
+        self.session = None
+        self.seq = random.randint(0, 0xffff)
+        self.ssrc = random.getrandbits(32)
+        self.next_ts = None          # RTP-Zeitstempel des nächsten Frames (64 bit)
+        self.first = True
+        self.latency_frames = REQ_LATENCY
+        self.backlog = {}
+        self.threads_running = False
+        self.last_audio = 0
+        self.pending = bytearray()   # Frames, die noch kein volles Paket ergeben
+
+    # ---------- RTSP ----------
+    def _request(self, cmd, headers=None, body=None, ctype=None):
+        self.cseq += 1
+        lines = [f"{cmd} {self.url} RTSP/1.0"]
+        for k, v in (headers or {}).items():
+            lines.append(f"{k}: {v}")
+        if body is not None:
+            lines.append(f"Content-Type: {ctype}")
+            lines.append(f"Content-Length: {len(body)}")
+        lines.append(f"CSeq: {self.cseq}")
+        lines.append("User-Agent: iTunes/7.6.2 (Windows; N;)")
+        lines.append(f"Client-Instance: {self.client_instance}")
+        if self.session:
+            lines.append(f"Session: {self.session}")
+        req = ("\r\n".join(lines) + "\r\n\r\n").encode()
+        if body is not None:
+            req += body.encode() if isinstance(body, str) else body
+        self.rtsp.sendall(req)
+        return self._response()
+
+    def _response(self):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = self.rtsp.recv(4096)
+            if not chunk:
+                raise ConnectionError("RTSP-Verbindung geschlossen")
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        lines = head.decode(errors="replace").split("\r\n")
+        status = lines[0]
+        hdrs = {}
+        for l in lines[1:]:
+            if ":" in l:
+                k, v = l.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        clen = int(hdrs.get("content-length", "0"))
+        while len(rest) < clen:
+            rest += self.rtsp.recv(4096)
+        if " 200 " not in status + " ":
+            raise ConnectionError(f"RTSP-Fehler: {status}")
+        return hdrs
+
+    def connect(self):
+        with self.lock:
+            self.rtsp = socket.create_connection((YAMAHA_IP, YAMAHA_PORT), timeout=5)
+            local_ip = self.rtsp.getsockname()[0]
+            sid = str(random.randint(1000000000, 4000000000))
+            self.client_instance = "%016x" % random.getrandbits(64)
+            self.url = f"rtsp://{local_ip}/{sid}"
+            self.cseq = 0
+            self.session = None
+
+            # UDP-Sockets: Timing muss vor SETUP offen sein
+            self.time_sock = self._udp()
+            self.ctrl_sock = self._udp()
+            self.audio_sock = self._udp()
+
+            sdp = ("v=0\r\n"
+                   f"o=iTunes {sid} 0 IN IP4 {local_ip}\r\n"
+                   "s=iTunes\r\n"
+                   f"c=IN IP4 {YAMAHA_IP}\r\n"
+                   "t=0 0\r\n"
+                   "m=audio 0 RTP/AVP 96\r\n"
+                   f"a=rtpmap:96 L16/{RATE}/2\r\n")
+            self._request("ANNOUNCE", body=sdp, ctype="application/sdp")
+            transport = ("RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;"
+                         f"control_port={self.ctrl_sock.getsockname()[1]};"
+                         f"timing_port={self.time_sock.getsockname()[1]}")
+            h = self._request("SETUP", headers={"Transport": transport})
+            self.session = h.get("session", "").split(";")[0]
+            ports = {}
+            for part in h.get("transport", "").split(";"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    ports[k] = v
+            self.audio_port = int(ports["server_port"])
+            self.ctrl_port = int(ports["control_port"])
+            self.timing_port = int(ports.get("timing_port", "0")) or None
+
+            start_ts = ns_to_ts(now_ns())
+            h = self._request("RECORD", headers={"Range": "npt=0-",
+                                                 "RTP-Info": f"seq={(self.seq + 1) & 0xffff};rtptime={start_ts & 0xffffffff}"})
+            if "audio-latency" in h:
+                self.latency_frames = max(REQ_LATENCY, int(h["audio-latency"]))
+            else:
+                self.latency_frames = REQ_LATENCY
+            self._request("SET_PARAMETER", body="volume: 0.000000\r\n", ctype="text/parameters")
+            self.connected = True
+            self.streaming = False
+            self.first = True
+            self.next_ts = None
+            self.backlog = {}
+            self.pending = bytearray()
+            self.last_keepalive = time.monotonic()
+            if not self.threads_running:
+                self.threads_running = True
+                threading.Thread(target=self._timing_loop, daemon=True).start()
+                threading.Thread(target=self._control_loop, daemon=True).start()
+                threading.Thread(target=self._sync_loop, daemon=True).start()
+            total = (self.latency_frames + LATENCY_MIN) * 1000 // RATE
+            log(f"verbunden mit {YAMAHA_IP}, Yamaha-Verzögerung {total} ms")
+
+    def _udp(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("0.0.0.0", 0))
+        return s
+
+    def disconnect(self):
+        with self.lock:
+            if not self.connected:
+                return
+            try:
+                self._request("TEARDOWN")
+            except Exception:
+                pass
+            for s in (self.rtsp, self.time_sock, self.ctrl_sock, self.audio_sock):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            self.connected = False
+            self.streaming = False
+            self.next_ts = None
+            log("Verbindung zum Yamaha beendet")
+
+    def flush(self):
+        with self.lock:
+            if self.connected and self.next_ts is not None:
+                try:
+                    self._request("FLUSH", headers={
+                        "RTP-Info": f"seq={(self.seq + 1) & 0xffff};rtptime={(self.next_ts + 1) & 0xffffffff}"})
+                except Exception as e:
+                    log("Flush fehlgeschlagen:", e)
+            self.next_ts = None
+            self.first = True
+            self.pending = bytearray()
+
+    # ---------- UDP-Helfer ----------
+    def _timing_loop(self):
+        while True:
+            try:
+                sock = self.time_sock
+                r, _, _ = select.select([sock], [], [], 1.0)
+                if not r:
+                    continue
+                data, addr = sock.recvfrom(128)
+                if len(data) < 32:
+                    continue
+                sec, frac = ns_to_ntp(now_ns())
+                rsp = struct.pack(">BBH", data[0], 0xd3, struct.unpack(">H", data[2:4])[0]) \
+                      + b"\x00\x00\x00\x00" + data[24:32] + struct.pack(">IIII", sec, frac, sec, frac)
+                sock.sendto(rsp, addr)
+            except Exception:
+                time.sleep(0.2)
+
+    def _control_loop(self):
+        while True:
+            try:
+                sock = self.ctrl_sock
+                r, _, _ = select.select([sock], [], [], 1.0)
+                if not r:
+                    continue
+                data, addr = sock.recvfrom(256)
+                if len(data) >= 8 and (data[1] & 0x7f) == 0x55:      # Paket-Wiederholung angefordert
+                    first_seq, count = struct.unpack(">HH", data[4:8])
+                    with self.lock:
+                        for i in range(count):
+                            pkt = self.backlog.get((first_seq + i) & 0xffff)
+                            if pkt:
+                                self.ctrl_sock.sendto(struct.pack(">BBH", 0x80, 0xd6, 1) + pkt,
+                                                      (YAMAHA_IP, self.ctrl_port))
+            except Exception:
+                time.sleep(0.2)
+
+    def _sync_loop(self):
+        while True:
+            time.sleep(1.0)
+            try:
+                with self.lock:
+                    if self.connected and self.streaming:
+                        self.send_sync(False)
+                    if self.connected and time.monotonic() - self.last_keepalive > 25:
+                        self.last_keepalive = time.monotonic()
+                        self._request("OPTIONS")
+            except Exception as e:
+                log("Verbindung gestört:", e)
+                self.disconnect()
+
+    def send_sync(self, first):
+        ts = self.next_ts
+        if ts is None:
+            return
+        sec, frac = ns_to_ntp(ts_to_ns(ts))
+        pkt = struct.pack(">BBHIIII", 0x80 | (0x10 if first else 0), 0xd4, 7,
+                          (ts - self.latency_frames) & 0xffffffff, sec, frac, ts & 0xffffffff)
+        self.ctrl_sock.sendto(pkt, (YAMAHA_IP, self.ctrl_port))
+
+    # ---------- Audio ----------
+    def target_ts(self, play_ns):
+        """RTP-Zeitstempel, damit ein Frame mit Soll-Zeit play_ns genau dann hörbar wird."""
+        delay = self.latency_frames + LATENCY_MIN
+        return ns_to_ts(play_ns - read_versatz_ns()) - delay
+
+    def audio(self, pcm, play_ns):
+        """pcm: S16_LE Stereo; play_ns: Soll-Zeit des ersten Frames (None = direkt anschließen)."""
+        with self.lock:
+            if not self.connected:
+                if play_ns is None:
+                    return
+                self.connect()
+            self.last_audio = time.monotonic()
+            if play_ns is not None:
+                want = self.target_ts(play_ns) - len(self.pending) // FRAME_BYTES
+                if self.next_ts is None:
+                    self.next_ts = want
+                    self.first = True
+                else:
+                    diff = want - self.next_ts
+                    if abs(diff) > RESYNC_FRAMES:
+                        log(f"neu ausgerichtet ({diff * 1000 // RATE:+d} ms)")
+                        self.flush()
+                        self.next_ts = self.target_ts(play_ns)
+                        self.first = True
+                    elif diff > TRIM_FRAMES:
+                        pcm = pcm[:FRAME_BYTES] + pcm            # 1 Frame einfügen
+                    elif diff < -TRIM_FRAMES and len(pcm) > FRAME_BYTES * 2:
+                        pcm = pcm[FRAME_BYTES:]                  # 1 Frame weglassen
+            elif self.next_ts is None:
+                return                                           # Stille ohne Zeitbezug verwerfen
+            self.pending += pcm
+            while len(self.pending) >= CHUNK * FRAME_BYTES:
+                block = bytes(self.pending[:CHUNK * FRAME_BYTES])
+                del self.pending[:CHUNK * FRAME_BYTES]
+                self._send_packet(block)
+
+    def _send_packet(self, block):
+        a = array.array("h")
+        a.frombytes(block)
+        if sys.byteorder == "little":
+            a.byteswap()                                         # L16 = Big Endian
+        self.seq = (self.seq + 1) & 0xffff
+        if not self.streaming:
+            self.streaming = True
+        hdr = struct.pack(">BBHII", 0x80, 0x60 | (0x80 if self.first else 0), self.seq,
+                          self.next_ts & 0xffffffff, self.ssrc)
+        pkt = hdr + a.tobytes()
+        if self.first:
+            self.send_sync(True)
+            self.first = False
+        self.audio_sock.sendto(pkt, (YAMAHA_IP, self.audio_port))
+        self.backlog[self.seq] = pkt
+        if len(self.backlog) > 1000:
+            self.backlog.pop(next(iter(self.backlog)))
+        self.next_ts += CHUNK
+
+
+def read_exact(f, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = f.read(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def main():
+    raop = Raop()
+
+    def idle_watch():
+        while True:
+            time.sleep(1)
+            with raop.lock:
+                if raop.connected and time.monotonic() - raop.last_audio > 4:
+                    raop.disconnect()
+    threading.Thread(target=idle_watch, daemon=True).start()
+
+    while not os.path.exists(FIFO):
+        time.sleep(0.5)
+    log("bereit, warte auf Ton")
+    while True:
+        with open(FIFO, "rb", buffering=0) as f:
+            while True:
+                hdr = read_exact(f, 40)
+                if hdr is None:
+                    break
+                if hdr[0:4] != b"SSBA":
+                    # neu synchronisieren: bis zum nächsten gültigen Kopf suchen
+                    buf = hdr
+                    while True:
+                        b = f.read(1)
+                        if not b:
+                            break
+                        buf = buf[1:] + b
+                        if buf[0:4] == b"SSBA":
+                            h2 = bytearray(buf)
+                            crc = struct.unpack("=I", h2[16:20])[0]
+                            h2[16:20] = b"\x00\x00\x00\x00"
+                            if zlib.crc32(bytes(h2[:40])) & 0xffffffff == crc:
+                                hdr = buf
+                                break
+                    if hdr[0:4] != b"SSBA":
+                        break
+                (magic, version, hlen, plen, seqno, crc, flags, _res, fmt, rtp,
+                 play) = struct.unpack("=4sHHIIIHHIIQ", hdr)
+                if hlen > 40:
+                    read_exact(f, hlen - 40)
+                payload = read_exact(f, plen) if plen else b""
+                if plen and payload is None:
+                    raop.flush()
+                    break
+                if flags & 0x2 or flags & 0x4:          # Flush / Stopp
+                    raop.flush()
+                    continue
+                if not plen:
+                    continue
+                if (fmt & 0x3f) != 3 or ((fmt >> 6) & 0x7ffff) * 2 != RATE or ((fmt >> 25) & 0x7f) != 2:
+                    continue                             # nur 44,1 kHz / S16_LE / Stereo
+                try:
+                    raop.audio(payload, play if flags & 0x1 else None)
+                except Exception as e:
+                    log("Fehler beim Senden:", e)
+                    raop.disconnect()
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    main()
