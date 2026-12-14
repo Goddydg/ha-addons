@@ -7,6 +7,17 @@
  * pre: Vorabsenkung, damit eine Anhebung nicht übersteuert
  */
 #include <stdint.h>
+#include <math.h>
+
+/* weicher Begrenzer: bis 75 % unverändert, darüber sanft gegen Vollaussteuerung */
+static double soft(double x)
+{
+    const double t = 24576.0, l = 32767.0;
+    double a = x < 0 ? -x : x;
+    if (a <= t) return x;
+    a = t + (l - t) * tanh((a - t) / (l - t));
+    return x < 0 ? -a : a;
+}
 
 void klang_process(int16_t *buf, int frames, const double *c, double *s, double pre)
 {
@@ -21,6 +32,7 @@ void klang_process(int16_t *buf, int frames, const double *c, double *s, double 
                 z[1] = q[2] * x - q[4] * y;
                 x = y;
             }
+            x = soft(x);
             if (x > 32767.0) x = 32767.0;
             if (x < -32768.0) x = -32768.0;
             buf[2 * i + ch] = (int16_t)(x >= 0 ? x + 0.5 : x - 0.5);

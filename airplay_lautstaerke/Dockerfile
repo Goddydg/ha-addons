@@ -37,7 +37,7 @@ RUN rm -f /etc/avahi/services/*.service && mkdir -p /run/dbus
 
 # Klangregelung (Bass/Höhen) als kleine C-Bibliothek für den Sender
 COPY klang.c /src/klang.c
-RUN gcc -O2 -shared -fPIC -o /usr/local/lib/libklang.so /src/klang.c
+RUN gcc -O2 -shared -fPIC -o /usr/local/lib/libklang.so /src/klang.c -lm
 
 COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh /
 RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh

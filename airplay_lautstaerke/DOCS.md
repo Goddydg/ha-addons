@@ -16,7 +16,7 @@ Lautstärke der Apple-Fernbedienung per MQTT unter `<topic>/volume`.
 
 Bass und Höhen für den weitergeleiteten Ton (Zone 2 des Yamaha hat selbst keine Klangregelung):
 
-- MQTT `<topic>/bass/set` und `<topic>/hoehen/set`: Wert in dB von −6 bis +6 (0 = unverändert).
+- MQTT `<topic>/bass/set` und `<topic>/hoehen/set`: Wert in dB von −10 bis +10 (0 = unverändert).
 - Aktuelle Werte (gespeichert, bleiben über Neustarts erhalten) unter `<topic>/bass` und `<topic>/hoehen`.
-- Bass wirkt ab etwa 120 Hz abwärts, Höhen ab etwa 8 kHz aufwärts. Bei Anhebung wird der Pegel vorab
-  um die halbe Anhebung abgesenkt, damit nichts übersteuert. Änderungen werden ohne Neustart übernommen.
+- Bass wirkt ab etwa 250 Hz abwärts, Höhen ab etwa 3,5 kHz aufwärts. Bei Anhebung wird der Pegel vorab
+  um die halbe Anhebung abgesenkt, Spitzen fängt ein weicher Begrenzer ab. Änderungen werden ohne Neustart übernommen.

@@ -60,12 +60,12 @@ def read_versatz_ns():
 class Klang:
     """Bass- und Höhenregelung (Kuhschwanz-Filter wie bei einer Klangregelung am Verstärker).
 
-    Werte in dB aus /data/klang_bass und /data/klang_hoehen (per MQTT gesetzt), werden laufend
+    Werte in dB (-10 bis +10) aus /data/klang_bass und /data/klang_hoehen (per MQTT gesetzt), werden laufend
     übernommen. Bei 0/0 wird der Ton unverändert durchgereicht. Bei Anhebung wird vorab um die halbe
-    Anhebung abgesenkt (Reserve gegen Übersteuern, Fernsehton hat genug Luft nach oben). Rechnet in C (libklang.so), damit die Zeitgenauigkeit bleibt.
+    Anhebung abgesenkt; was dann noch über die Grenze ginge, fängt ein weicher Begrenzer ab. Rechnet in C (libklang.so), damit die Zeitgenauigkeit bleibt.
     """
-    BASS_HZ = 120.0
-    HOEHEN_HZ = 8000.0
+    BASS_HZ = 250.0       # wirkt auch auf kleinen Lautsprechern hörbar
+    HOEHEN_HZ = 3500.0    # Sprachverständlichkeit / Brillanz
     FILES = ("/data/klang_bass", "/data/klang_hoehen")
 
     def __init__(self):
@@ -89,7 +89,7 @@ class Klang:
         try:
             with open(path) as f:
                 v = float(f.read().strip().replace(",", "."))
-            return max(-6.0, min(6.0, v))
+            return max(-10.0, min(10.0, v))
         except Exception:
             return 0.0
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Empfängt Bass/Höhen per MQTT (<topic>/bass/set, <topic>/hoehen/set, Werte in dB, -6 bis +6),
+# Empfängt Bass/Höhen per MQTT (<topic>/bass/set, <topic>/hoehen/set, Werte in dB, -10 bis +10),
 # speichert sie in /data/klang_bass bzw. /data/klang_hoehen und meldet sie unter <topic>/bass
 # und <topic>/hoehen zurück. Der Sender übernimmt die Werte ohne Neustart.
 . /tmp/mqtt.env
@@ -20,8 +20,8 @@ while true; do
     case "$val" in
       ''|*[!0-9.-]*) echo "Klang ignoriert (kein Zahlenwert): $val"; continue ;;
     esac
-    ok="$(awk -v v="$val" 'BEGIN { print (v >= -6 && v <= 6) ? 1 : 0 }')"
-    [ "$ok" = 1 ] || { echo "Klang ignoriert (außerhalb -6 bis +6 dB): $val"; continue; }
+    ok="$(awk -v v="$val" 'BEGIN { print (v >= -10 && v <= 10) ? 1 : 0 }')"
+    [ "$ok" = 1 ] || { echo "Klang ignoriert (außerhalb -10 bis +10 dB): $val"; continue; }
     val="$(awk -v v="$val" 'BEGIN { printf "%.1f", v }')"
     echo "$val" > "/data/klang_${name}"
     pub "$name" "$val"
