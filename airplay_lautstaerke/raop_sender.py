@@ -11,7 +11,7 @@ jeden Block genau zu diesem Zeitpunkt abspielt. Zeitbasis für den Yamaha ist di
 Folgt der Apple TV einer neuen Zeitbasis (Live-TV, Sprünge), wird sofort neu ausgerichtet;
 kleine Abweichungen werden unhörbar (1 Frame je Paket) nachgezogen.
 """
-import os, sys, socket, struct, time, zlib, threading, random, select, array, collections
+import os, sys, socket, struct, time, zlib, threading, random, select, array, collections, ctypes, math
 
 RATE = 44100
 CHUNK = 352                     # Frames je RTP-Paket
@@ -55,6 +55,97 @@ def read_versatz_ns():
             return int(float(f.read().strip()) * 1_000_000_000)
     except Exception:
         return 0
+
+
+class Klang:
+    """Bass- und Höhenregelung (Kuhschwanz-Filter wie bei einer Klangregelung am Verstärker).
+
+    Werte in dB aus /data/klang_bass und /data/klang_hoehen (per MQTT gesetzt), werden laufend
+    übernommen. Bei 0/0 wird der Ton unverändert durchgereicht. Bei Anhebung wird vorab um die halbe
+    Anhebung abgesenkt (Reserve gegen Übersteuern, Fernsehton hat genug Luft nach oben). Rechnet in C (libklang.so), damit die Zeitgenauigkeit bleibt.
+    """
+    BASS_HZ = 120.0
+    HOEHEN_HZ = 8000.0
+    FILES = ("/data/klang_bass", "/data/klang_hoehen")
+
+    def __init__(self):
+        self.lib = None
+        try:
+            self.lib = ctypes.CDLL("/usr/local/lib/libklang.so")
+            self.lib.klang_process.restype = None
+            self.lib.klang_process.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                               ctypes.c_void_p, ctypes.c_double]
+        except Exception as e:
+            log("Klangregelung nicht verfügbar:", e)
+        self.gains = (0.0, 0.0)
+        self.coefs = (ctypes.c_double * 10)()
+        self.state = (ctypes.c_double * 8)()
+        self.pre = 1.0
+        self.next_check = 0.0
+        self._reload(force=True)
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path) as f:
+                v = float(f.read().strip().replace(",", "."))
+            return max(-6.0, min(6.0, v))
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _shelf(gain_db, freq, high):
+        a = 10 ** (gain_db / 40.0)
+        w0 = 2 * math.pi * freq / RATE
+        cw, sw = math.cos(w0), math.sin(w0)
+        alpha = sw / 2 * math.sqrt(2.0)          # Flankensteilheit S = 1
+        k = 2 * math.sqrt(a) * alpha
+        if high:
+            b0 = a * ((a + 1) + (a - 1) * cw + k)
+            b1 = -2 * a * ((a - 1) + (a + 1) * cw)
+            b2 = a * ((a + 1) + (a - 1) * cw - k)
+            a0 = (a + 1) - (a - 1) * cw + k
+            a1 = 2 * ((a - 1) - (a + 1) * cw)
+            a2 = (a + 1) - (a - 1) * cw - k
+        else:
+            b0 = a * ((a + 1) - (a - 1) * cw + k)
+            b1 = 2 * a * ((a - 1) - (a + 1) * cw)
+            b2 = a * ((a + 1) - (a - 1) * cw - k)
+            a0 = (a + 1) + (a - 1) * cw + k
+            a1 = -2 * ((a - 1) + (a + 1) * cw)
+            a2 = (a + 1) + (a - 1) * cw - k
+        return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
+
+    def _reload(self, force=False):
+        gains = tuple(self._read(p) for p in self.FILES)
+        if gains == self.gains and not force:
+            return
+        bass, hoehen = gains
+        c = self._shelf(bass, self.BASS_HZ, False) + self._shelf(hoehen, self.HOEHEN_HZ, True)
+        for i, v in enumerate(c):
+            self.coefs[i] = v
+        self.pre = 10 ** (-max(0.0, bass, hoehen) / 2 / 20.0)   # halbe Anhebung als Reserve
+        if gains == (0.0, 0.0):
+            for i in range(8):
+                self.state[i] = 0.0
+        if not force or gains != (0.0, 0.0):
+            log(f"Klang: Bass {bass:+.1f} dB, Höhen {hoehen:+.1f} dB")
+        self.gains = gains
+
+    def process(self, pcm):
+        t = time.monotonic()
+        if t >= self.next_check:
+            self.next_check = t + 0.5
+            self._reload()
+        if self.lib is None or self.gains == (0.0, 0.0):
+            return pcm
+        buf = bytearray(pcm)
+        frames = len(buf) // FRAME_BYTES
+        if frames:
+            cbuf = (ctypes.c_char * len(buf)).from_buffer(buf)
+            self.lib.klang_process(ctypes.addressof(cbuf), frames, self.coefs, self.state, self.pre)
+            del cbuf
+        return bytes(buf)
 
 
 class Raop:
@@ -372,6 +463,7 @@ def read_exact(f, n):
 
 def main():
     raop = Raop()
+    klang = Klang()
 
     def idle_watch():
         while True:
@@ -423,6 +515,7 @@ def main():
                 if (fmt & 0x3f) != 3 or ((fmt >> 6) & 0x7ffff) * 2 != RATE or ((fmt >> 25) & 0x7f) != 2:
                     continue                             # nur 44,1 kHz / S16_LE / Stereo
                 try:
+                    payload = klang.process(payload)
                     raop.audio(payload, play if flags & 0x1 else None)
                 except Exception as e:
                     log(f"Fehler beim Senden ({getattr(raop, 'step', '?')}):", e)

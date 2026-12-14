@@ -35,6 +35,10 @@ RUN git clone --depth=1 -b "${SPS_VERSION}" https://github.com/mikebrady/shairpo
 
 RUN rm -f /etc/avahi/services/*.service && mkdir -p /run/dbus
 
-COPY start.sh raop_sender.py versatz_listener.sh /
-RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh
+# Klangregelung (Bass/Höhen) als kleine C-Bibliothek für den Sender
+COPY klang.c /src/klang.c
+RUN gcc -O2 -shared -fPIC -o /usr/local/lib/libklang.so /src/klang.c
+
+COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh /
+RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh
 ENTRYPOINT ["/start.sh"]

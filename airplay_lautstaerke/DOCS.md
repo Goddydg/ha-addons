@@ -11,3 +11,12 @@ AirPlay-2-Lautsprecher (Name einstellbar, Standard „Küche Ton“) für den Ap
 - **Weiterleitung aus**: stummer Lautsprecher, der nur die Lautstärke meldet.
 
 Lautstärke der Apple-Fernbedienung per MQTT unter `<topic>/volume`.
+
+## Klangregelung (ab 4.2.0)
+
+Bass und Höhen für den weitergeleiteten Ton (Zone 2 des Yamaha hat selbst keine Klangregelung):
+
+- MQTT `<topic>/bass/set` und `<topic>/hoehen/set`: Wert in dB von −6 bis +6 (0 = unverändert).
+- Aktuelle Werte (gespeichert, bleiben über Neustarts erhalten) unter `<topic>/bass` und `<topic>/hoehen`.
+- Bass wirkt ab etwa 120 Hz abwärts, Höhen ab etwa 8 kHz aufwärts. Bei Anhebung wird der Pegel vorab
+  um die halbe Anhebung abgesenkt, damit nichts übersteuert. Änderungen werden ohne Neustart übernommen.

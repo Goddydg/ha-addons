@@ -25,6 +25,10 @@ else
   echo "$OPT_ADVANCE" > /data/versatz_option
 fi
 
+# Klangregelung (Bass/Höhen in dB), bleibt über Neustarts erhalten
+[ -f /data/klang_bass ]   || echo "0.0" > /data/klang_bass
+[ -f /data/klang_hoehen ] || echo "0.0" > /data/klang_hoehen
+
 # MQTT-Zugangsdaten vom Supervisor holen (Mosquitto-App)
 SVC=/tmp/mqtt.json
 curl -fsS -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" http://supervisor/services/mqtt -o "$SVC" 2>/dev/null \
@@ -115,6 +119,7 @@ if [ "$FWD" = 1 ]; then
   ( while true; do python3 -u /raop_sender.py; echo "Sender neu gestartet"; sleep 2; done ) &
 fi
 /versatz_listener.sh &
+/klang_listener.sh &
 
 set +e
 cd /
