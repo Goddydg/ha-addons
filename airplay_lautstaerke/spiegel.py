@@ -158,7 +158,11 @@ async def _warten(self):
     proto = self.stream_protocol
     zustand = None
     info_geloggt = 0
+    beginn = time.monotonic()
     while w is not None and not w.stop.is_set():
+        if SEGMENTE[0] == 0 and time.monotonic() - beginn > 10:
+            log("Apple TV holt nach 10 s noch keine Bilddaten")
+            break
         try:
             neu = proto.playbackState() if hasattr(proto, "playbackState") else None
         except Exception:
@@ -322,6 +326,18 @@ class Spiegel:
             return 0
 
     async def _play(self):
+        """Wiedergabe starten; hängt das Apple TV (holt keine Abschnitte), neu versuchen."""
+        for versuch in range(1, 5):
+            if not self.active:
+                return
+            SEGMENTE[0] = 0
+            await self._play_once()
+            if not self.active or SEGMENTE[0] > 0:
+                return
+            log(f"Apple TV hat keine Bilddaten geholt – neuer Versuch ({versuch + 1})")
+            await asyncio.sleep(1.0)
+
+    async def _play_once(self):
         global AKTUELL
         try:
             info = ha_apple_tv()
@@ -338,6 +354,13 @@ class Spiegel:
                         svc.credentials = cred
                 except ValueError:
                     pass
+            # nur AirPlay verbinden – die übrigen Kanäle braucht es hier nicht (und sie stören)
+            for svc in conf.services:
+                if svc.protocol != Protocol.AirPlay:
+                    try:
+                        svc.enabled = False
+                    except Exception:
+                        pass
             self.atv = await pyatv.connect(conf, self.loop)
             if self.local_ip is None:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -524,6 +547,7 @@ async def uxplay_log(sp):
 
 
 ANFRAGEN = [0]
+SEGMENTE = [0]
 
 
 def anfrage_log(text):
@@ -552,6 +576,7 @@ async def http_server():
         path = f"{HLS_DIR}/{name}"
         if not os.path.exists(path):
             raise web.HTTPNotFound()
+        SEGMENTE[0] += 1
         anfrage_log(name)
         return web.FileResponse(path, headers={"Content-Type": "video/mp2t", "Cache-Control": "no-cache"})
 
