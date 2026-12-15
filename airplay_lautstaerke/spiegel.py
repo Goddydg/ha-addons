@@ -252,6 +252,8 @@ class Spiegel:
               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p")
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning" if not DEBUG else "info",
                "-fflags", "+nobuffer+genpts", "-flags", "low_delay",
+               # das iPhone schickt kaum echte Schlüsselbilder: alle Bilder ausgeben, nicht auf ein IDR warten
+               "-flags2", "+showall", "-err_detect", "ignore_err", "-ec", "favor_inter+guess_mvs+deblock",
                "-use_wallclock_as_timestamps", "1",
                "-probesize", "200000", "-analyzeduration", "0",
                "-f", "h264", "-i", "pipe:0", "-an", "-vf", vf,
@@ -274,16 +276,14 @@ class Spiegel:
         self.ffmpeg_ready = True
 
         # warten, bis zwei Abschnitte fertig sind
-        for _ in range(300):
+        gewartet = 0
+        while self._segment_count() < 2:
             if not self.active:
                 return
-            if self._segment_count() >= 2:
-                break
             await asyncio.sleep(0.1)
-        else:
-            log("ffmpeg liefert kein Bild – Spiegelung wird beendet")
-            await self.stop_session()
-            return
+            gewartet += 1
+            if gewartet == 150:
+                log("noch kein Bild vom iPhone umgewandelt – warte weiter (Bildschirm still?)")
         self.play_task = self.loop.create_task(self._play())
         self.loop.create_task(self._sync())
 
