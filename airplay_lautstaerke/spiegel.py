@@ -20,7 +20,6 @@ import pyatv
 from pyatv.const import Protocol
 from pyatv import exceptions as atv_exc
 from pyatv.protocols.airplay import player as ap_player
-from pyatv.support.http import decode_bplist_from_body
 
 HLS_DIR = "/tmp/hls"
 VIDEO_IN = 5600
@@ -95,37 +94,66 @@ class Wiedergabe:
 AKTUELL = None
 
 
+def _finde_position(obj):
+    """Sucht in der Antwort des Apple TV nach der Abspielposition (Sekunden) und der Rate."""
+    pos = rate = None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in ("position", "currenttime", "elapsedtime", "position-seconds") and isinstance(v, (int, float)):
+                pos = float(v)
+            elif kl == "rate" and isinstance(v, (int, float)):
+                rate = float(v)
+            elif isinstance(v, dict) and {"value", "timescale"} <= set(v) and kl in ("position", "currenttime"):
+                try:
+                    pos = float(v["value"]) / float(v["timescale"])
+                except Exception:
+                    pass
+            elif isinstance(v, (dict, list)):
+                p2, r2 = _finde_position(v)
+                pos = pos if pos is not None else p2
+                rate = rate if rate is not None else r2
+    elif isinstance(obj, list):
+        for v in obj:
+            p2, r2 = _finde_position(v)
+            pos = pos if pos is not None else p2
+            rate = rate if rate is not None else r2
+    return pos, rate
+
+
 async def _warten(self):
-    """Ersetzt pyatv's Warteschleife: Verbindung offen halten, Position mitschreiben.
-    Neuere tvOS-Versionen verweigern /playback-info (403) – dann wird nur offen gehalten."""
+    """Ersetzt pyatv's Warteschleife: Verbindung offen halten, Zustand und Position mitschreiben."""
     w = AKTUELL
-    fehler = 0
+    proto = self.stream_protocol
+    zustand = None
+    info_geloggt = False
     while w is not None and not w.stop.is_set():
         try:
-            resp = await self.rtsp.connection.get("/playback-info")
-            parsed = decode_bplist_from_body(resp) if resp.body else {}
-            if "error" in parsed:
-                log("Apple TV meldet Fehler:", parsed["error"])
+            neu = proto.playbackState() if hasattr(proto, "playbackState") else None
+        except Exception:
+            neu = None
+        if neu != zustand:
+            log(f"Apple TV: {neu}")
+            zustand = neu
+            if neu == "stopped":
                 break
-            if "position" in parsed and "duration" in parsed:
-                w.info_ok = True
-                w.positions.append((now_ns(), float(parsed["position"]), float(parsed.get("rate", 0))))
-                w.positions = w.positions[-20:]
-            elif w.info_ok is None and parsed:
-                dbg("playback-info:", parsed)
-            fehler = 0
-        except atv_exc.AuthenticationError:
-            if w.info_ok is None:
-                log("Apple TV gibt keine Abspielposition heraus – Ton-Verzögerung nach Erfahrungswert")
-            w.info_ok = False
-        except (RuntimeError, atv_exc.ConnectionLostError):
-            log("AirPlay-Verbindung zum Apple TV beendet")
-            break
-        except Exception as e:
-            fehler += 1
-            dbg("playback-info:", e)
-            if fehler > 10:
-                break
+        if w.info_ok is not False and hasattr(proto, "playbackInfo"):
+            try:
+                t_vor = now_ns()
+                info = await asyncio.wait_for(proto.playbackInfo(), 2)
+                t = (t_vor + now_ns()) // 2
+                if not info_geloggt:
+                    log("Abspiel-Info vom Apple TV:", str(info)[:600])
+                    info_geloggt = True
+                pos, rate = _finde_position(info)
+                if pos is not None:
+                    w.info_ok = True
+                    w.positions.append((t, pos, rate if rate is not None else 1.0))
+                    w.positions = w.positions[-20:]
+            except Exception as e:
+                if w.info_ok is None:
+                    log("Apple TV liefert keine Abspielposition:", repr(e)[:200])
+                w.info_ok = False
         try:
             await asyncio.wait_for(w.stop.wait(), 0.5)
         except asyncio.TimeoutError:
