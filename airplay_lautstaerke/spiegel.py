@@ -13,7 +13,7 @@ Dieser Dienst
   3. ermittelt, wie weit das Bild auf dem Fernseher hinterherläuft, und schreibt diese
      Verzögerung nach /tmp/spiegel_delay – der Ton wird dann genau so viel später abgespielt.
 """
-import asyncio, json, os, plistlib, shutil, signal, socket, statistics, subprocess, sys, time
+import asyncio, json, struct, os, plistlib, shutil, signal, socket, statistics, subprocess, sys, time
 
 from aiohttp import web
 import pyatv
@@ -149,8 +149,9 @@ class Spiegel:
         self.play_task = None
         self.wiedergabe = None
         self.local_ip = None
-        self.sock_out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock_out.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
+        self.sps = None
+        self.pps = None
+        self.fu = None
         self.delay = STANDARD_DELAY
         self._write_delay(None)
 
@@ -172,15 +173,65 @@ class Spiegel:
 
     # ----- Bild-Empfang (RTP von UxPlay) -----
     def video_packet(self, data):
+        """RTP (H.264, RFC 6184) entpacken und als Bytestrom an ffmpeg geben (Pipe: kein Paketverlust)."""
         self.last_video = time.monotonic()
+        nals = self._depay(data)
+        if not nals:
+            return
+        for nal in nals:
+            t = nal[0] & 0x1f
+            if t == 7:
+                self.sps = nal
+            elif t == 8:
+                self.pps = nal
         if not self.active:
             self.start_session()
-        if self.ffmpeg_ready:
-            self.sock_out.sendto(data, ("127.0.0.1", VIDEO_FFMPEG))
+        out = b"".join(b"\x00\x00\x00\x01" + n for n in nals)
+        if self.ffmpeg_ready and self.ffmpeg is not None:
+            self._write(out)
         else:
-            self.buffer.append(data)
-            if len(self.buffer) > 20000:
-                self.buffer = self.buffer[-20000:]
+            self.buffer.append(out)
+
+    def _write(self, chunk):
+        try:
+            self.ffmpeg.stdin.write(chunk)
+            self.ffmpeg.stdin.flush()
+        except Exception as e:
+            dbg("ffmpeg-Eingang:", e)
+
+    def _depay(self, data):
+        if len(data) < 13:
+            return []
+        cc = data[0] & 0x0f
+        off = 12 + 4 * cc
+        if data[0] & 0x10:
+            if len(data) < off + 4:
+                return []
+            off += 4 + 4 * struct.unpack(">H", data[off + 2:off + 4])[0]
+        pl = data[off:]
+        if not pl:
+            return []
+        t = pl[0] & 0x1f
+        if 1 <= t <= 23:
+            return [bytes(pl)]
+        if t == 24:                                   # STAP-A
+            res, i = [], 1
+            while i + 2 <= len(pl):
+                n = struct.unpack(">H", pl[i:i + 2])[0]
+                i += 2
+                res.append(bytes(pl[i:i + n]))
+                i += n
+            return res
+        if t == 28 and len(pl) > 2:                   # FU-A
+            fu = pl[1]
+            if fu & 0x80:                             # Anfang
+                self.fu = bytearray([(pl[0] & 0xe0) | (fu & 0x1f)]) + pl[2:]
+            elif self.fu is not None:
+                self.fu += pl[2:]
+            if fu & 0x40 and self.fu is not None:     # Ende
+                nal, self.fu = bytes(self.fu), None
+                return [nal]
+        return []
 
     def start_session(self):
         self.active = True
@@ -196,19 +247,14 @@ class Spiegel:
     async def _session(self):
         shutil.rmtree(HLS_DIR, ignore_errors=True)
         os.makedirs(HLS_DIR, exist_ok=True)
-        sdp = os.path.join(HLS_DIR, "..", "spiegel.sdp")
-        with open(sdp, "w") as f:
-            f.write("v=0\no=- 0 0 IN IP4 127.0.0.1\ns=Spiegel\nc=IN IP4 127.0.0.1\nt=0 0\n"
-                    f"m=video {VIDEO_FFMPEG} RTP/AVP 96\na=rtpmap:96 H264/90000\n"
-                    "a=fmtp:96 packetization-mode=1\n")
         w, h = GROESSE.lower().split("x")
         vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p")
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning" if not DEBUG else "info",
                "-fflags", "+nobuffer+genpts", "-flags", "low_delay",
-               "-protocol_whitelist", "file,udp,rtp", "-reorder_queue_size", "64",
-               "-analyzeduration", "800000", "-probesize", "2000000",
-               "-i", sdp, "-an", "-vf", vf,
+               "-use_wallclock_as_timestamps", "1",
+               "-probesize", "200000", "-analyzeduration", "0",
+               "-f", "h264", "-i", "pipe:0", "-an", "-vf", vf,
                "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
                "-profile:v", "high", "-level", "4.1",
                "-b:v", "4500k", "-maxrate", "6000k", "-bufsize", "6000k",
@@ -219,14 +265,12 @@ class Spiegel:
                "-hls_flags", "independent_segments+temp_file",
                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts",
                f"{HLS_DIR}/live.m3u8"]
-        self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-        await asyncio.sleep(0.8)
-        # gepufferte Pakete (mit dem ersten Vollbild) nachreichen
-        while self.buffer:
-            teil, self.buffer = self.buffer[:40], self.buffer[40:]
-            for pkt in teil:
-                self.sock_out.sendto(pkt, ("127.0.0.1", VIDEO_FFMPEG))
-            await asyncio.sleep(0.004)
+        self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        vorspann = b""
+        if self.sps and self.pps:
+            vorspann = b"\x00\x00\x00\x01" + self.sps + b"\x00\x00\x00\x01" + self.pps
+        self._write(vorspann + b"".join(self.buffer))
+        self.buffer = []
         self.ffmpeg_ready = True
 
         # warten, bis zwei Abschnitte fertig sind
@@ -339,6 +383,10 @@ class Spiegel:
         AKTUELL = None
         self.wiedergabe = None
         if self.ffmpeg is not None:
+            try:
+                self.ffmpeg.stdin.close()
+            except Exception:
+                pass
             self.ffmpeg.terminate()
             try:
                 self.ffmpeg.wait(3)
