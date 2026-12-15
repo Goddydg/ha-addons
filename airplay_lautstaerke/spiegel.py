@@ -13,7 +13,7 @@ Dieser Dienst
   3. ermittelt, wie weit das Bild auf dem Fernseher hinterherläuft, und schreibt diese
      Verzögerung nach /tmp/spiegel_delay – der Ton wird dann genau so viel später abgespielt.
 """
-import asyncio, json, struct, os, plistlib, shutil, signal, socket, statistics, subprocess, sys, time
+import asyncio, json, struct, threading, os, plistlib, shutil, signal, socket, statistics, subprocess, sys, time
 
 from aiohttp import web
 import pyatv
@@ -22,6 +22,7 @@ from pyatv import exceptions as atv_exc
 from pyatv.protocols.airplay import player as ap_player
 
 HLS_DIR = "/tmp/hls"
+VIDEO_FIFO = "/tmp/spiegel_bild.h264"
 VIDEO_IN = 5600
 VIDEO_FFMPEG = 5602
 HTTP_PORT = int(os.environ.get("SPIEGEL_HTTP_PORT", "8099"))
@@ -177,9 +178,7 @@ class Spiegel:
         self.play_task = None
         self.wiedergabe = None
         self.local_ip = None
-        self.sps = None
-        self.pps = None
-        self.fu = None
+        self.lock = threading.RLock()
         self.delay = STANDARD_DELAY
         self._write_delay(None)
 
@@ -199,26 +198,35 @@ class Spiegel:
         with open(STATE_FILE, "w") as f:
             f.write("1\n")
 
-    # ----- Bild-Empfang (RTP von UxPlay) -----
-    def video_packet(self, data):
-        """RTP (H.264, RFC 6184) entpacken und als Bytestrom an ffmpeg geben (Pipe: kein Paketverlust)."""
-        self.last_video = time.monotonic()
-        nals = self._depay(data)
-        if not nals:
-            return
-        for nal in nals:
-            t = nal[0] & 0x1f
-            if t == 7:
-                self.sps = nal
-            elif t == 8:
-                self.pps = nal
-        if not self.active:
-            self.start_session()
-        out = b"".join(b"\x00\x00\x00\x01" + n for n in nals)
-        if self.ffmpeg_ready and self.ffmpeg is not None:
-            self._write(out)
-        else:
-            self.buffer.append(out)
+    # ----- Bild-Empfang: UxPlay schreibt den entschlüsselten H.264-Strom in eine Pipe -----
+    def video_reader(self):
+        """Läuft in eigenem Thread: liest den Bildstrom verlustfrei und reicht ihn an ffmpeg."""
+        if not os.path.exists(VIDEO_FIFO):
+            os.mkfifo(VIDEO_FIFO)
+        while True:
+            try:
+                with open(VIDEO_FIFO, "rb", buffering=0) as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        self.video_data(chunk)
+            except Exception as e:
+                log("Bild-Pipe:", e)
+                time.sleep(1)
+
+    def video_data(self, chunk):
+        with self.lock:
+            self.last_video = time.monotonic()
+            if not self.active:
+                self.active = True
+                self.buffer = [chunk]
+                self.loop.call_soon_threadsafe(self.start_session)
+                return
+            if self.ffmpeg_ready and self.ffmpeg is not None:
+                self._write(chunk)
+            else:
+                self.buffer.append(chunk)
 
     def _write(self, chunk):
         try:
@@ -227,45 +235,10 @@ class Spiegel:
         except Exception as e:
             dbg("ffmpeg-Eingang:", e)
 
-    def _depay(self, data):
-        if len(data) < 13:
-            return []
-        cc = data[0] & 0x0f
-        off = 12 + 4 * cc
-        if data[0] & 0x10:
-            if len(data) < off + 4:
-                return []
-            off += 4 + 4 * struct.unpack(">H", data[off + 2:off + 4])[0]
-        pl = data[off:]
-        if not pl:
-            return []
-        t = pl[0] & 0x1f
-        if 1 <= t <= 23:
-            return [bytes(pl)]
-        if t == 24:                                   # STAP-A
-            res, i = [], 1
-            while i + 2 <= len(pl):
-                n = struct.unpack(">H", pl[i:i + 2])[0]
-                i += 2
-                res.append(bytes(pl[i:i + n]))
-                i += n
-            return res
-        if t == 28 and len(pl) > 2:                   # FU-A
-            fu = pl[1]
-            if fu & 0x80:                             # Anfang
-                self.fu = bytearray([(pl[0] & 0xe0) | (fu & 0x1f)]) + pl[2:]
-            elif self.fu is not None:
-                self.fu += pl[2:]
-            if fu & 0x40 and self.fu is not None:     # Ende
-                nal, self.fu = bytes(self.fu), None
-                return [nal]
-        return []
-
     def start_session(self):
         ANFRAGEN[0] = 0
         self.active = True
         self.t0 = now_ns()
-        self.buffer = []
         self.ffmpeg_ready = False
         self.delay = STANDARD_DELAY
         log("Spiegelung beginnt")
@@ -297,16 +270,14 @@ class Spiegel:
                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts",
                f"{HLS_DIR}/live.m3u8"]
         self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        vorspann = b""
-        if self.sps and self.pps:
-            vorspann = b"\x00\x00\x00\x01" + self.sps + b"\x00\x00\x00\x01" + self.pps
-        self._write(vorspann + b"".join(self.buffer))
-        self.buffer = []
-        self.ffmpeg_ready = True
+        with self.lock:
+            self._write(b"".join(self.buffer))
+            self.buffer = []
+            self.ffmpeg_ready = True
 
         # warten, bis zwei Abschnitte fertig sind
         gewartet = 0
-        while self._segment_count() < 2:
+        while self._segment_count() < 3:
             if not self.active:
                 return
             await asyncio.sleep(0.1)
@@ -400,8 +371,10 @@ class Spiegel:
         global AKTUELL
         if not self.active:
             return
-        self.active = False
-        self.ffmpeg_ready = False
+        with self.lock:
+            self.active = False
+            self.ffmpeg_ready = False
+            self.buffer = []
         log("Spiegelung beendet")
         mqtt_pub("status", "aus")
         self._write_delay(None)
@@ -447,14 +420,6 @@ class Spiegel:
                 await self.stop_session()
 
 
-class VideoIn(asyncio.DatagramProtocol):
-    def __init__(self, sp):
-        self.sp = sp
-
-    def datagram_received(self, data, addr):
-        self.sp.video_packet(data)
-
-
 async def uxplay_log(sp):
     """UxPlay starten und an seinen Meldungen erkennen, wann das iPhone verbunden ist."""
     name = os.environ.get("SPIEGEL_NAME", "Küche Fernsehen")
@@ -464,7 +429,9 @@ async def uxplay_log(sp):
     mac = os.environ.get("SPIEGEL_MAC", "02:6b:75:65:63:68")
     cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
            "-vs", "fakesink", "-reset", "5",
-           "-vrtp", f"config-interval=-1 ! udpsink host=127.0.0.1 port={VIDEO_IN} sync=false",
+           # Bild nicht selbst dekodieren (spart Rechenzeit), sondern verlustfrei in die Pipe schreiben
+           "-vrtp", "! fakesink sync=false",
+           "-vdmp", VIDEO_FIFO[:-len(".h264")],
            "-artp", "! udpsink host=127.0.0.1 port=5610 sync=false"]
     while True:
         log(f"Starte Spiegel-Empfänger „{name}“")
@@ -507,8 +474,8 @@ async def http_server():
                 text = f.read()
         except FileNotFoundError:
             raise web.HTTPNotFound()
-        # immer am Anfang beginnen: dann ist Position 0 = erstes Bild vom iPhone
-        text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n", 1)
+        # nah am aktuellen Ende einsteigen (wenig Verzögerung); die Position zählt trotzdem ab Abschnitt 0
+        text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-2.0,PRECISE=YES\n", 1)
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
@@ -536,10 +503,9 @@ async def main():
     sp = Spiegel(loop)
     mqtt_pub("status", "aus")
     await http_server()
-    vsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    vsock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
-    vsock.bind(("127.0.0.1", VIDEO_IN))
-    await loop.create_datagram_endpoint(lambda: VideoIn(sp), sock=vsock)
+    if not os.path.exists(VIDEO_FIFO):
+        os.mkfifo(VIDEO_FIFO)
+    threading.Thread(target=sp.video_reader, daemon=True).start()
     loop.create_task(sp.watchdog())
     await uxplay_log(sp)
 
