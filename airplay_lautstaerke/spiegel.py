@@ -35,8 +35,17 @@ HA_STORAGE = "/homeassistant/.storage/core.config_entries"
 DEBUG = os.environ.get("RAOP_DEBUG", "0") not in ("", "0")
 
 
+# Ausgaben gehen auf stderr; stdout wird stillgelegt, weil die pyatv-Testversion jede
+# AirPlay-Anfrage ausgibt und das Protokoll sonst überläuft
+_ERR = sys.__stderr__
+
+
+def out(*a):
+    print(*a, file=_ERR, flush=True)
+
+
 def log(*a):
-    print("[Spiegel]", *a, flush=True)
+    out("[Spiegel]", *a)
 
 
 def dbg(*a):
@@ -280,7 +289,7 @@ class Spiegel:
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning" if not DEBUG else "info",
                "-fflags", "+nobuffer", "-probesize", "300000", "-analyzeduration", "300000",
                "-f", "mpegts", "-i", "pipe:0", "-an", "-c:v", "copy",
-               "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+               "-f", "hls", "-hls_time", "0.5", "-hls_list_size", "0",
                "-hls_playlist_type", "event",
                "-hls_flags", "independent_segments+temp_file+program_date_time",
                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts",
@@ -469,10 +478,11 @@ async def uxplay_log(sp):
     VIDEO_SINK = (f"queue ! videoscale add-borders=true ! "
                   f"video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 ! videorate ! "
                   f"video/x-raw,framerate=60/1 ! videoconvert ! video/x-raw,format=I420 ! "
-                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=60 bitrate=6000 ! "
+                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=30 bitrate=6000 ! "
                   f"video/x-h264,profile=high ! h264parse config-interval=-1 ! mpegtsmux ! "
                   f"filesink location={VIDEO_FIFO} buffer-mode=unbuffered")
     cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
+           "-db", "-0.01:0",
            "-vs", "fakesink", "-reset", "5",
            # UxPlay dekodiert das Bild selbst (bewährt), skaliert, wandelt es in festes 30-fps-H.264
            # mit einem Schlüsselbild je Sekunde (60 fps) und schreibt es als MPEG-TS in die Pipe
@@ -493,9 +503,20 @@ async def uxplay_log(sp):
             elif ("connection request from" in line or "ERROR" in line or "***" in line
                   or "Initialized server" in line or "Using " in line or "using " in line
                   or "MAC" in line or "dnssd" in line.lower() or "register" in line.lower()):
-                print("[UxPlay]", line, flush=True)
+                out("[UxPlay]", line)
+            elif "AirPlay volume" in line:
+                # Lautstärke vom iPhone: sofort an den Yamaha (Zone 2) melden statt den Ton zu dämpfen,
+                # sonst würde jede Änderung erst nach der Bild-Verzögerung hörbar
+                try:
+                    pct = float(line.split("slider", 1)[1].split("%", 1)[0])
+                    if "-144" in line:
+                        pct = 0.0
+                    mqtt_pub("lautstaerke", f"{pct / 100:.3f}", retain=False)
+                    dbg(line)
+                except Exception:
+                    pass
             elif DEBUG:
-                print("[UxPlay]", line, flush=True)
+                out("[UxPlay]", line)
         await proc.wait()
         log(f"UxPlay beendet (Code {proc.returncode}), Neustart in 5 s")
         sp.connections = 0
@@ -519,7 +540,8 @@ async def http_server():
                 text = f.read()
         except FileNotFoundError:
             raise web.HTTPNotFound()
-        # Einstieg wie bei Live-Sendungen üblich etwa 3 Abschnitte vor dem Ende (stockt nicht)
+        # Einstieg 1,5 s vor dem Ende (statt üblich 3 Abschnittslängen): weniger Verzögerung
+        text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-1.5,PRECISE=YES\n", 1)
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
@@ -555,4 +577,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    sys.stdout = open(os.devnull, "w")
     asyncio.run(main())
