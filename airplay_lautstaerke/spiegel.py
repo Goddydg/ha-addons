@@ -476,7 +476,7 @@ async def uxplay_log(sp):
            "-vs", "fakesink", "-reset", "5",
            # UxPlay dekodiert das Bild selbst (bewährt), skaliert, wandelt es in festes 30-fps-H.264
            # mit einem Schlüsselbild je Sekunde (60 fps) und schreibt es als MPEG-TS in die Pipe
-           "-avdec", "-vsync", "no", "-vs", VIDEO_SINK,
+           "-avdec", "-vsync", "-vs", VIDEO_SINK,
            "-artp", "! udpsink host=127.0.0.1 port=5610 sync=false"]
     while True:
         log(f"Starte Spiegel-Empfänger „{name}“")
