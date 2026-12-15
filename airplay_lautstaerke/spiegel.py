@@ -373,7 +373,10 @@ async def uxplay_log(sp):
     """UxPlay starten und an seinen Meldungen erkennen, wann das iPhone verbunden ist."""
     name = os.environ.get("SPIEGEL_NAME", "Küche Fernsehen")
     port = os.environ.get("SPIEGEL_PORT", "7300")
-    cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d",
+    # eigene, feste Geräte-Adresse: sonst meldet sich UxPlay mit derselben Kennung wie
+    # „Küche Ton“ (Shairport Sync) an, und das iPhone zeigt nur einen der beiden an
+    mac = os.environ.get("SPIEGEL_MAC", "02:6b:75:65:63:68")
+    cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
            "-vs", "fakesink", "-reset", "5",
            "-vrtp", f"config-interval=-1 ! udpsink host=127.0.0.1 port={VIDEO_IN} sync=false",
            "-artp", "! udpsink host=127.0.0.1 port=5610 sync=false"]
@@ -390,7 +393,8 @@ async def uxplay_log(sp):
                     pass
                 dbg(line)
             elif ("connection request from" in line or "ERROR" in line or "***" in line
-                  or "Initialized server" in line or "Using " in line):
+                  or "Initialized server" in line or "Using " in line or "using " in line
+                  or "MAC" in line or "dnssd" in line.lower() or "register" in line.lower()):
                 print("[UxPlay]", line, flush=True)
             elif DEBUG:
                 print("[UxPlay]", line, flush=True)
