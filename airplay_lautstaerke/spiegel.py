@@ -234,6 +234,7 @@ class Spiegel:
         return []
 
     def start_session(self):
+        ANFRAGEN[0] = 0
         self.active = True
         self.t0 = now_ns()
         self.buffer = []
@@ -284,6 +285,8 @@ class Spiegel:
             gewartet += 1
             if gewartet == 150:
                 log("noch kein Bild vom iPhone umgewandelt – warte weiter (Bildschirm still?)")
+        log(f"{self._segment_count()} Abschnitte bereit, starte Wiedergabe auf dem Apple TV")
+        self.loop.create_task(self._status())
         self.play_task = self.loop.create_task(self._play())
         self.loop.create_task(self._sync())
 
@@ -334,6 +337,13 @@ class Spiegel:
                 except Exception:
                     pass
                 self.atv = None
+
+    async def _status(self):
+        n = 0
+        while self.active and n < 12:
+            await asyncio.sleep(10)
+            n += 1
+            log(f"Status: {self._segment_count()} Abschnitte, {ANFRAGEN[0]} Anfragen vom Apple TV")
 
     async def _sync(self):
         """Verzögerung des Bildes messen (Abspielposition vom Apple TV) und an den Ton weitergeben."""
@@ -452,8 +462,18 @@ async def uxplay_log(sp):
         await asyncio.sleep(5)
 
 
+ANFRAGEN = [0]
+
+
+def anfrage_log(text):
+    ANFRAGEN[0] += 1
+    if ANFRAGEN[0] <= 12 or ANFRAGEN[0] % 60 == 0:
+        log(f"Apple TV holt {text} (Anfrage {ANFRAGEN[0]})")
+
+
 async def http_server():
     async def playlist(request):
+        anfrage_log(f"Liste von {request.remote}")
         try:
             with open(f"{HLS_DIR}/live.m3u8") as f:
                 text = f.read()
@@ -471,7 +491,7 @@ async def http_server():
         path = f"{HLS_DIR}/{name}"
         if not os.path.exists(path):
             raise web.HTTPNotFound()
-        dbg("Apple TV holt", name)
+        anfrage_log(name)
         return web.FileResponse(path, headers={"Content-Type": "video/mp2t", "Cache-Control": "no-cache"})
 
     app = web.Application()
