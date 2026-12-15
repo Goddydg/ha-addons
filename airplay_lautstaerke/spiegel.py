@@ -22,7 +22,7 @@ from pyatv import exceptions as atv_exc
 from pyatv.protocols.airplay import player as ap_player
 
 HLS_DIR = "/tmp/hls"
-VIDEO_FIFO = "/tmp/spiegel_bild.h264"
+VIDEO_FIFO = "/tmp/spiegel_bild.ts"
 VIDEO_IN = 5600
 VIDEO_FFMPEG = 5602
 HTTP_PORT = int(os.environ.get("SPIEGEL_HTTP_PORT", "8099"))
@@ -138,7 +138,8 @@ async def _warten(self):
             zustand = neu
             if neu == "stopped":
                 break
-        if w.info_ok is not False and hasattr(proto, "playbackInfo"):
+        w.versuche = getattr(w, "versuche", 0) + 1
+        if hasattr(proto, "playbackInfo") and (w.info_ok is not False or w.versuche % 4 == 0):
             try:
                 t_vor = now_ns()
                 info = await asyncio.wait_for(proto.playbackInfo(), 2)
@@ -211,6 +212,8 @@ class Spiegel:
                         if not chunk:
                             break
                         self.video_data(chunk)
+                # UxPlay hat den Bildstrom geschlossen: Spiegelung zu Ende
+                self.loop.call_soon_threadsafe(lambda: self.loop.create_task(self.stop_session()))
             except Exception as e:
                 log("Bild-Pipe:", e)
                 time.sleep(1)
@@ -249,21 +252,9 @@ class Spiegel:
     async def _session(self):
         shutil.rmtree(HLS_DIR, ignore_errors=True)
         os.makedirs(HLS_DIR, exist_ok=True)
-        w, h = GROESSE.lower().split("x")
-        vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p")
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning" if not DEBUG else "info",
-               "-fflags", "+nobuffer+genpts", "-flags", "low_delay",
-               # das iPhone schickt kaum echte Schlüsselbilder: alle Bilder ausgeben, nicht auf ein IDR warten
-               "-flags2", "+showall", "-err_detect", "ignore_err", "-ec", "favor_inter+guess_mvs+deblock",
-               "-use_wallclock_as_timestamps", "1",
-               "-probesize", "200000", "-analyzeduration", "0",
-               "-f", "h264", "-i", "pipe:0", "-an", "-vf", vf,
-               "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
-               "-profile:v", "high", "-level", "4.1",
-               "-b:v", "4500k", "-maxrate", "6000k", "-bufsize", "6000k",
-               "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
-               "-force_key_frames", "expr:gte(t,n_forced*1)",
+               "-fflags", "+nobuffer", "-probesize", "300000", "-analyzeduration", "300000",
+               "-f", "mpegts", "-i", "pipe:0", "-an", "-c:v", "copy",
                "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
                "-hls_playlist_type", "event",
                "-hls_flags", "independent_segments+temp_file",
@@ -427,11 +418,18 @@ async def uxplay_log(sp):
     # eigene, feste Geräte-Adresse: sonst meldet sich UxPlay mit derselben Kennung wie
     # „Küche Ton“ (Shairport Sync) an, und das iPhone zeigt nur einen der beiden an
     mac = os.environ.get("SPIEGEL_MAC", "02:6b:75:65:63:68")
+    w, h = GROESSE.lower().split("x")
+    VIDEO_SINK = (f"queue ! videoscale add-borders=true ! "
+                  f"video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 ! videorate ! "
+                  f"video/x-raw,framerate=30/1 ! videoconvert ! video/x-raw,format=I420 ! "
+                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=30 bitrate=5000 ! "
+                  f"video/x-h264,profile=high ! h264parse config-interval=-1 ! mpegtsmux ! "
+                  f"filesink location={VIDEO_FIFO} buffer-mode=unbuffered")
     cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
            "-vs", "fakesink", "-reset", "5",
-           # Bild nicht selbst dekodieren (spart Rechenzeit), sondern verlustfrei in die Pipe schreiben
-           "-vrtp", "! fakesink sync=false",
-           "-vdmp", VIDEO_FIFO[:-len(".h264")],
+           # UxPlay dekodiert das Bild selbst (bewährt), skaliert, wandelt es in festes 30-fps-H.264
+           # mit einem Schlüsselbild je Sekunde und schreibt es als MPEG-TS in die Pipe
+           "-avdec", "-vsync", "no", "-vs", VIDEO_SINK,
            "-artp", "! udpsink host=127.0.0.1 port=5610 sync=false"]
     while True:
         log(f"Starte Spiegel-Empfänger „{name}“")
