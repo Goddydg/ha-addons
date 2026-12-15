@@ -170,11 +170,13 @@ async def _warten(self):
                         log("Abspiel-Info vom Apple TV:", str(info)[:900])
                         info_geloggt += 1
                 pos, rate = _finde_position(info)
-                datum = _finde_datum(info)
-                if pos is not None or datum is not None:
+                inner = info.get("info", {}) if isinstance(info, dict) else {}
+                datum = inner.get("date") if isinstance(inner.get("date"), __import__("datetime").datetime) else None
+                stalls = inner.get("stallCount")
+                if inner.get("playbackState") == "playing" and (pos is not None or datum is not None):
                     w.info_ok = True
-                    w.positions.append((t, pos, rate if rate is not None else 1.0, datum, time.time()))
-                    w.positions = w.positions[-20:]
+                    w.positions.append((t, pos, rate if rate is not None else 1.0, datum, time.time(), stalls))
+                    w.positions = w.positions[-30:]
             except Exception as e:
                 if w.info_ok is None:
                     log("Apple TV liefert keine Abspielposition:", repr(e)[:200])
@@ -359,38 +361,46 @@ class Spiegel:
             log(f"Status: {self._segment_count()} Abschnitte, {ANFRAGEN[0]} Anfragen vom Apple TV")
 
     async def _sync(self):
-        """Verzögerung des Bildes verfolgen und an den Ton weitergeben.
+        """Verzögerung des Bildes bestimmen und an den Ton weitergeben.
 
-        Liefert das Apple TV die Programmzeit des gezeigten Bildes, wird die Verzögerung direkt
-        gemessen. Sonst wird vom Startwert aus jedes Stocken des Bildes (Position bleibt stehen,
-        Zeit läuft weiter) aufaddiert."""
+        Am Anfang wird sie einmal genau gemessen (Programmzeit des gezeigten Bildes gegen die Uhr).
+        Danach wird sie nur noch geändert, wenn das Bild wirklich stockt (Position bleibt hinter der
+        Uhr zurück) – jede Änderung bedeutet einen kurzen Ton-Neuansatz, deshalb so selten wie möglich."""
         gemeldet = None
-        start = None              # (Zeit ns, Position) beim ersten flüssigen Abspielen
+        basis = None             # (Zeit ns, Position s) nach dem Einrasten
+        stock = 0.0
         while self.active:
             await asyncio.sleep(1.0)
             w = self.wiedergabe
-            if w is None or not w.positions:
+            if w is None:
                 continue
-            proben = w.positions[-6:]
-            mit_datum = [(wand - d.timestamp()) for (_, _, _, d, wand) in proben if d is not None]
-            neu = None
-            if len(mit_datum) >= 3:
+            proben = w.positions
+            if basis is None:
+                mit_datum = [wand - d.replace(tzinfo=__import__("datetime").timezone.utc).timestamp()
+                             for (_, _, _, d, wand, _) in proben[-6:] if d is not None]
+                if len(mit_datum) < 5:
+                    continue
                 neu = statistics.median(mit_datum)
-            else:
-                mit_pos = [(t, p) for (t, p, r, _, _) in proben if p is not None and r > 0.5]
-                if len(mit_pos) >= 3:
-                    if start is None:
-                        start = mit_pos[-1]
-                        continue
-                    t, p = mit_pos[-1]
-                    rueckstand = ((t - start[0]) / 1e9) - (p - start[1])   # aufgelaufenes Stocken
-                    neu = STANDARD_DELAY + max(0.0, rueckstand)
-            if neu is None or not (0.5 < neu < 60):
-                continue
-            if abs(neu - self.delay) > 0.12:
-                log(f"Bild läuft {neu:.2f} s hinterher – Ton wird angepasst (vorher {self.delay:.2f} s)")
+                if not (0.5 < neu < 30):
+                    continue
+                letzte = [(t, p) for (t, p, *_r) in proben if p is not None]
+                if not letzte:
+                    continue
+                basis = letzte[-1]
+                log(f"Bild läuft {neu:.2f} s hinterher – Ton eingestellt")
                 self.delay = neu
                 self._write_delay(self.delay)
+            else:
+                letzte = [(t, p) for (t, p, *_r) in proben if p is not None]
+                if not letzte:
+                    continue
+                t, p = letzte[-1]
+                rueckstand = (t - basis[0]) / 1e9 - (p - basis[1])
+                if rueckstand - stock > 0.3:              # Bild hat gestockt
+                    self.delay += rueckstand - stock
+                    stock = rueckstand
+                    log(f"Bild hat gestockt – Ton wird nachgezogen auf {self.delay:.2f} s")
+                    self._write_delay(self.delay)
             if gemeldet is None or abs(gemeldet - self.delay) > 0.01:
                 gemeldet = self.delay
                 mqtt_pub("verzoegerung", f"{self.delay:.3f}")
@@ -458,14 +468,14 @@ async def uxplay_log(sp):
     w, h = GROESSE.lower().split("x")
     VIDEO_SINK = (f"queue ! videoscale add-borders=true ! "
                   f"video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 ! videorate ! "
-                  f"video/x-raw,framerate=30/1 ! videoconvert ! video/x-raw,format=I420 ! "
-                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=30 bitrate=5000 ! "
+                  f"video/x-raw,framerate=60/1 ! videoconvert ! video/x-raw,format=I420 ! "
+                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=60 bitrate=6000 ! "
                   f"video/x-h264,profile=high ! h264parse config-interval=-1 ! mpegtsmux ! "
                   f"filesink location={VIDEO_FIFO} buffer-mode=unbuffered")
     cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
            "-vs", "fakesink", "-reset", "5",
            # UxPlay dekodiert das Bild selbst (bewährt), skaliert, wandelt es in festes 30-fps-H.264
-           # mit einem Schlüsselbild je Sekunde und schreibt es als MPEG-TS in die Pipe
+           # mit einem Schlüsselbild je Sekunde (60 fps) und schreibt es als MPEG-TS in die Pipe
            "-avdec", "-vsync", "no", "-vs", VIDEO_SINK,
            "-artp", "! udpsink host=127.0.0.1 port=5610 sync=false"]
     while True:
