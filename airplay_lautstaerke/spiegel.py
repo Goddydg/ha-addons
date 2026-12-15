@@ -122,12 +122,33 @@ def _finde_position(obj):
     return pos, rate
 
 
+def _finde_datum(obj):
+    """Sucht ein Datum (Programmzeit des gerade gezeigten Bildes) in der Antwort des Apple TV."""
+    import datetime as _dt
+    if isinstance(obj, _dt.datetime):
+        return obj
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, _dt.datetime) and "date" in str(k).lower():
+                return v
+        for v in obj.values():
+            d = _finde_datum(v)
+            if d is not None:
+                return d
+    if isinstance(obj, list):
+        for v in obj:
+            d = _finde_datum(v)
+            if d is not None:
+                return d
+    return None
+
+
 async def _warten(self):
     """Ersetzt pyatv's Warteschleife: Verbindung offen halten, Zustand und Position mitschreiben."""
     w = AKTUELL
     proto = self.stream_protocol
     zustand = None
-    info_geloggt = False
+    info_geloggt = 0
     while w is not None and not w.stop.is_set():
         try:
             neu = proto.playbackState() if hasattr(proto, "playbackState") else None
@@ -144,13 +165,15 @@ async def _warten(self):
                 t_vor = now_ns()
                 info = await asyncio.wait_for(proto.playbackInfo(), 2)
                 t = (t_vor + now_ns()) // 2
-                if not info_geloggt:
-                    log("Abspiel-Info vom Apple TV:", str(info)[:600])
-                    info_geloggt = True
+                if info_geloggt < 4 and (zustand == "playing" or not info_geloggt):
+                    if w.versuche % 20 == 1 or not info_geloggt:
+                        log("Abspiel-Info vom Apple TV:", str(info)[:900])
+                        info_geloggt += 1
                 pos, rate = _finde_position(info)
-                if pos is not None:
+                datum = _finde_datum(info)
+                if pos is not None or datum is not None:
                     w.info_ok = True
-                    w.positions.append((t, pos, rate if rate is not None else 1.0))
+                    w.positions.append((t, pos, rate if rate is not None else 1.0, datum, time.time()))
                     w.positions = w.positions[-20:]
             except Exception as e:
                 if w.info_ok is None:
@@ -257,7 +280,7 @@ class Spiegel:
                "-f", "mpegts", "-i", "pipe:0", "-an", "-c:v", "copy",
                "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
                "-hls_playlist_type", "event",
-               "-hls_flags", "independent_segments+temp_file",
+               "-hls_flags", "independent_segments+temp_file+program_date_time",
                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts",
                f"{HLS_DIR}/live.m3u8"]
         self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -336,22 +359,36 @@ class Spiegel:
             log(f"Status: {self._segment_count()} Abschnitte, {ANFRAGEN[0]} Anfragen vom Apple TV")
 
     async def _sync(self):
-        """Verzögerung des Bildes messen (Abspielposition vom Apple TV) und an den Ton weitergeben."""
+        """Verzögerung des Bildes verfolgen und an den Ton weitergeben.
+
+        Liefert das Apple TV die Programmzeit des gezeigten Bildes, wird die Verzögerung direkt
+        gemessen. Sonst wird vom Startwert aus jedes Stocken des Bildes (Position bleibt stehen,
+        Zeit läuft weiter) aufaddiert."""
         gemeldet = None
+        start = None              # (Zeit ns, Position) beim ersten flüssigen Abspielen
         while self.active:
             await asyncio.sleep(1.0)
             w = self.wiedergabe
             if w is None or not w.positions:
                 continue
-            werte = []
-            for t, pos, rate in w.positions[-8:]:
-                if rate > 0.5:
-                    werte.append((t - self.t0) / 1e9 - pos)
-            if len(werte) < 3:
+            proben = w.positions[-6:]
+            mit_datum = [(wand - d.timestamp()) for (_, _, _, d, wand) in proben if d is not None]
+            neu = None
+            if len(mit_datum) >= 3:
+                neu = statistics.median(mit_datum)
+            else:
+                mit_pos = [(t, p) for (t, p, r, _, _) in proben if p is not None and r > 0.5]
+                if len(mit_pos) >= 3:
+                    if start is None:
+                        start = mit_pos[-1]
+                        continue
+                    t, p = mit_pos[-1]
+                    rueckstand = ((t - start[0]) / 1e9) - (p - start[1])   # aufgelaufenes Stocken
+                    neu = STANDARD_DELAY + max(0.0, rueckstand)
+            if neu is None or not (0.5 < neu < 60):
                 continue
-            neu = statistics.median(werte)
-            if abs(neu - self.delay) > 0.03:
-                log(f"Bild läuft {neu:.3f} s hinterher – Ton wird angepasst (vorher {self.delay:.3f} s)")
+            if abs(neu - self.delay) > 0.12:
+                log(f"Bild läuft {neu:.2f} s hinterher – Ton wird angepasst (vorher {self.delay:.2f} s)")
                 self.delay = neu
                 self._write_delay(self.delay)
             if gemeldet is None or abs(gemeldet - self.delay) > 0.01:
@@ -472,8 +509,7 @@ async def http_server():
                 text = f.read()
         except FileNotFoundError:
             raise web.HTTPNotFound()
-        # nah am aktuellen Ende einsteigen (wenig Verzögerung); die Position zählt trotzdem ab Abschnitt 0
-        text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-2.0,PRECISE=YES\n", 1)
+        # Einstieg wie bei Live-Sendungen üblich etwa 3 Abschnitte vor dem Ende (stockt nicht)
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
