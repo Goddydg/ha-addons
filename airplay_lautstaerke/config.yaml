@@ -1,7 +1,7 @@
 name: AirPlay Lautstärke-Empfänger
-version: "4.2.1"
+version: "5.0.0"
 slug: airplay_lautstaerke
-description: AirPlay-2-Lautsprecher für den Apple TV. Leitet den Ton zeitgenau per AirPlay an den Yamaha weiter und meldet die Lautstärke der Apple-Fernbedienung per MQTT an Home Assistant.
+description: AirPlay-2-Lautsprecher für den Apple TV. Leitet den Ton zeitgenau per AirPlay an den Yamaha weiter und meldet die Lautstärke der Apple-Fernbedienung per MQTT an Home Assistant. Dazu ein Spiegel-Empfänger fürs iPhone – Bild auf den Apple TV, Ton auf den Yamaha.
 url: https://github.com/Goddydg/ha-addons
 arch:
   - aarch64
@@ -12,6 +12,9 @@ boot: auto
 host_network: true
 services:
   - mqtt:need
+map:
+  - type: homeassistant_config
+    read_only: true
 options:
   airplay_name: "Küche"
   mqtt_topic: "kueche_lautstaerke"
@@ -19,6 +22,10 @@ options:
   yamaha_ip: "192.168.178.70"
   weiterleitung_latenz_ms: 1000
   ton_vorziehen_sekunden: 1.0
+  spiegel: true
+  spiegel_name: "Küche Fernsehen"
+  spiegel_aufloesung: "1280x720"
+  spiegel_standard_verzoegerung: 4.0
   protokoll_ausfuehrlich: false
 schema:
   airplay_name: str
@@ -27,4 +34,9 @@ schema:
   yamaha_ip: str
   weiterleitung_latenz_ms: int(200,5000)
   ton_vorziehen_sekunden: float(-1,3)
+  spiegel: bool
+  spiegel_name: str
+  spiegel_aufloesung: list(1280x720|1920x1080|960x540)
+  spiegel_standard_verzoegerung: float(0,15)
+  spiegel_apple_tv_ip: str?
   protokoll_ausfuehrlich: bool

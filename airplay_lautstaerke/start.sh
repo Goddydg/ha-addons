@@ -15,6 +15,12 @@ YAMAHA_IP="$(json_str yamaha_ip "$OPTS")"
 RAOP_MS="$(json_raw weiterleitung_latenz_ms "$OPTS")"; [ -n "$RAOP_MS" ] || RAOP_MS=1000
 OPT_ADVANCE="$(json_raw ton_vorziehen_sekunden "$OPTS")"; [ -n "$OPT_ADVANCE" ] || OPT_ADVANCE=1.0
 VERBOSE="$(json_raw protokoll_ausfuehrlich "$OPTS")"
+SPIEGEL="$(json_raw spiegel "$OPTS")";              [ -n "$SPIEGEL" ] || SPIEGEL=true
+SPIEGEL_NAME="$(json_str spiegel_name "$OPTS")";    [ -n "$SPIEGEL_NAME" ] || SPIEGEL_NAME="Küche Fernsehen"
+SPIEGEL_GROESSE="$(json_str spiegel_aufloesung "$OPTS")"; [ -n "$SPIEGEL_GROESSE" ] || SPIEGEL_GROESSE="1280x720"
+SPIEGEL_STANDARD_VERZOEGERUNG="$(json_raw spiegel_standard_verzoegerung "$OPTS")"; [ -n "$SPIEGEL_STANDARD_VERZOEGERUNG" ] || SPIEGEL_STANDARD_VERZOEGERUNG=4.0
+SPIEGEL_APPLE_TV_IP="$(json_str spiegel_apple_tv_ip "$OPTS")"
+export SPIEGEL_NAME SPIEGEL_GROESSE SPIEGEL_STANDARD_VERZOEGERUNG SPIEGEL_APPLE_TV_IP
 
 # Versatz: zuletzt per Schieberegler gesetzter Wert hat Vorrang vor der Option.
 # Wird die Option geändert, gilt wieder die Option.
@@ -120,6 +126,10 @@ if [ "$FWD" = 1 ]; then
 fi
 /versatz_listener.sh &
 /klang_listener.sh &
+if [ "$SPIEGEL" = "true" ] && [ "$FWD" = 1 ]; then
+  /spiegel_versatz_listener.sh &
+  ( while true; do /spiegel.py; echo "Spiegel-Empfänger neu gestartet"; sleep 3; done ) &
+fi
 
 set +e
 cd /

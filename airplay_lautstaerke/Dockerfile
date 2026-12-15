@@ -39,6 +39,21 @@ RUN rm -f /etc/avahi/services/*.service && mkdir -p /run/dbus
 COPY klang.c /src/klang.c
 RUN gcc -O2 -shared -fPIC -o /usr/local/lib/libklang.so /src/klang.c -lm
 
-COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh /
-RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh
+# ---------- Spiegel-Empfänger (iPhone-Bildschirmsynchronisierung) ----------
+# UxPlay: AirPlay-Spiegel-Empfänger; Bild und Ton werden per RTP lokal weitergereicht
+ARG UXPLAY_REF=master
+RUN apk add --no-cache cmake gstreamer-dev gst-plugins-base-dev gst-plugins-base gst-plugins-good \
+      gst-plugins-bad gst-libav avahi-compat-libdns_sd ffmpeg py3-pip \
+ && git clone --depth=1 -b "${UXPLAY_REF}" https://github.com/FDH2/UxPlay /src/uxplay \
+ && cd /src/uxplay && mkdir build && cd build \
+ && cmake .. -DUSE_DNS_SD=ON -DNO_X11_DEPS=ON -DCMAKE_BUILD_TYPE=Release \
+ && make -j4 && make install \
+ && rm -rf /src/uxplay
+
+# pyatv (gleiche Version wie Home Assistant) zum Abspielen des Bildes auf dem Apple TV
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir "pyatv==0.18.0"
+
+COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh spiegel.py spiegel_versatz_listener.sh /
+RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh /spiegel.py /spiegel_versatz_listener.sh
 ENTRYPOINT ["/start.sh"]

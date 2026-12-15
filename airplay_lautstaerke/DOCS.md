@@ -20,3 +20,17 @@ Bass und Höhen für den weitergeleiteten Ton (Zone 2 des Yamaha hat selbst kein
 - Aktuelle Werte (gespeichert, bleiben über Neustarts erhalten) unter `<topic>/bass` und `<topic>/hoehen`.
 - Bass wirkt ab etwa 250 Hz abwärts, Höhen ab etwa 3,5 kHz aufwärts. Bei Anhebung wird der Pegel vorab
   um die halbe Anhebung abgesenkt, Spitzen fängt ein weicher Begrenzer ab. Änderungen werden ohne Neustart übernommen.
+
+## Spiegel-Empfänger fürs iPhone (ab 5.0.0)
+
+Ein zweiter AirPlay-Empfänger (`spiegel_name`, Standard „Küche Fernsehen“) nimmt die
+Bildschirmsynchronisierung vom iPhone an (UxPlay):
+
+- **Bild**: wird als Videostrom (HLS, nur Bild) per AirPlay auf dem Küchen-Apple-TV abgespielt.
+  Die Kopplungsdaten kommen aus der Apple-TV-Integration von Home Assistant (nur lesend).
+- **Ton**: geht über den zeitgenauen Sender an den Yamaha, genau um die Zeit verzögert, die das
+  Bild auf dem Fernseher hinterherläuft. Liefert der Apple TV seine Abspielposition, wird diese
+  Verzögerung laufend gemessen, sonst gilt `spiegel_standard_verzoegerung`.
+- Feinausgleich per MQTT `<topic>/spiegel_versatz/set` (Sekunden, positiv = Ton früher).
+- Zustand per MQTT: `<topic>/spiegel/status` (an/aus), gemessene Verzögerung unter `<topic>/spiegel/verzoegerung`.
+- Während der Spiegelung hat ihr Ton Vorrang vor dem Apple-TV-Ton.

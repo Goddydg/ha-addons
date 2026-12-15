@@ -372,13 +372,16 @@ class Raop:
         self.ctrl_sock.sendto(pkt, (YAMAHA_IP, self.ctrl_port))
 
     # ---------- Audio ----------
-    def target_ts(self, play_ns):
+    def target_ts(self, play_ns, versatz_ns=None):
         """RTP-Zeitstempel, damit ein Frame mit Soll-Zeit play_ns genau dann hörbar wird."""
         delay = self.latency_frames + LATENCY_MIN
-        return ns_to_ts(play_ns - read_versatz_ns()) - delay
+        if versatz_ns is None:
+            versatz_ns = read_versatz_ns()
+        return ns_to_ts(play_ns - versatz_ns) - delay
 
-    def audio(self, pcm, play_ns):
-        """pcm: S16_LE Stereo; play_ns: Soll-Zeit des ersten Frames (None = direkt anschließen)."""
+    def audio(self, pcm, play_ns, versatz_ns=None):
+        """pcm: S16_LE Stereo; play_ns: Soll-Zeit des ersten Frames (None = direkt anschließen).
+        versatz_ns: eigener Feinausgleich (Spiegelung), sonst der Wert für den Apple TV."""
         with self.lock:
             if not self.connected:
                 if play_ns is None:
@@ -386,7 +389,7 @@ class Raop:
                 self.connect()
             self.last_audio = time.monotonic()
             if play_ns is not None:
-                want = self.target_ts(play_ns) - len(self.pending) // FRAME_BYTES
+                want = self.target_ts(play_ns, versatz_ns) - len(self.pending) // FRAME_BYTES
                 if self.next_ts is None:
                     self.next_ts = want
                     self.first = True
@@ -395,7 +398,7 @@ class Raop:
                     if abs(diff) > RESYNC_FRAMES:
                         log(f"neu ausgerichtet ({diff * 1000 // RATE:+d} ms)")
                         self.flush()
-                        self.next_ts = self.target_ts(play_ns)
+                        self.next_ts = self.target_ts(play_ns, versatz_ns)
                         self.first = True
                     elif diff > TRIM_FRAMES:
                         pcm = pcm[:FRAME_BYTES] + pcm            # 1 Frame einfügen
@@ -461,9 +464,101 @@ def read_exact(f, n):
     return buf
 
 
+SPIEGEL_PORT = 5610
+SPIEGEL_DELAY_FILE = "/tmp/spiegel_delay"
+SPIEGEL_VERSATZ_FILE = "/data/spiegel_versatz"
+spiegel_last = 0.0          # letzter Ton von der Spiegelung (monotonic)
+
+
+def read_float(path, default):
+    try:
+        with open(path) as f:
+            return float(f.read().strip().replace(",", "."))
+    except Exception:
+        return default
+
+
+def spiegel_loop(raop, klang):
+    """Ton der iPhone-Spiegelung (UxPlay, RTP L16 Big Endian, 44,1 kHz Stereo).
+
+    Jedes Paket wird um genau die Zeit verzögert abgespielt, die das Bild auf dem Fernseher
+    hinterherläuft (/tmp/spiegel_delay, von spiegel.py gemessen) – plus Feinausgleich."""
+    global spiegel_last
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+    sock.bind(("127.0.0.1", SPIEGEL_PORT))
+    base = None          # Ankunftszeit (ns) des RTP-Zeitpunkts 0, laufend auf das frühestmögliche korrigiert
+    ext = None           # fortlaufender RTP-Zeitstempel
+    last_rtp = None
+    late_count = 0
+    delay_cache = (0.0, 0.5, 0.0)
+    log("Spiegel-Ton bereit")
+    while True:
+        try:
+            data = sock.recv(4096)
+        except Exception:
+            time.sleep(0.1)
+            continue
+        arrival = now_ns()
+        if len(data) < 12:
+            continue
+        cc = data[0] & 0x0f
+        off = 12 + 4 * cc
+        if data[0] & 0x10 and len(data) >= off + 4:
+            off += 4 + 4 * struct.unpack(">H", data[off + 2:off + 4])[0]
+        payload = data[off:]
+        if not payload:
+            continue
+        rtp = struct.unpack(">I", data[4:8])[0]
+        if last_rtp is None or ext is None:
+            ext = rtp
+        else:
+            d = (rtp - last_rtp) & 0xffffffff
+            if d >= 0x80000000:
+                d -= 0x100000000
+            if abs(d) > RATE * 2:          # neuer Strom
+                base = None
+                ext = rtp
+            else:
+                ext += d
+        last_rtp = rtp
+        rel = arrival - ts_to_ns(ext)
+        if base is None or rel < base:
+            base = rel
+            late_count = 0
+        elif rel - base > 250_000_000:      # dauerhaft später (Unterbrechung) -> neu verankern
+            late_count += 1
+            if late_count > 20:
+                base = rel
+                late_count = 0
+        else:
+            late_count = 0
+        t = time.monotonic()
+        if t - delay_cache[0] > 0.25:
+            aktiv = os.path.exists(SPIEGEL_DELAY_FILE)
+            delay = read_float(SPIEGEL_DELAY_FILE, 0.5) if aktiv else 0.5
+            versatz = read_float(SPIEGEL_VERSATZ_FILE, 0.0)
+            delay_cache = (t, delay, versatz)
+        _, delay, versatz = delay_cache
+        play_ns = base + ts_to_ns(ext) + int(delay * 1e9)
+        a = array.array("h")
+        a.frombytes(payload[:len(payload) // 2 * 2])
+        if sys.byteorder == "little":
+            a.byteswap()
+        pcm = a.tobytes()
+        spiegel_last = t
+        try:
+            pcm = klang.process(pcm)
+            raop.audio(pcm, play_ns, int(versatz * 1e9))
+        except Exception as e:
+            log(f"Fehler beim Senden (Spiegel, {getattr(raop, 'step', '?')}):", e)
+            raop.disconnect()
+
+
 def main():
     raop = Raop()
     klang = Klang()
+    threading.Thread(target=spiegel_loop, args=(raop, Klang()), daemon=True).start()
 
     def idle_watch():
         while True:
@@ -514,6 +609,8 @@ def main():
                     continue
                 if (fmt & 0x3f) != 3 or ((fmt >> 6) & 0x7ffff) * 2 != RATE or ((fmt >> 25) & 0x7f) != 2:
                     continue                             # nur 44,1 kHz / S16_LE / Stereo
+                if time.monotonic() - spiegel_last < 2.0:
+                    continue                             # Spiegelung hat Vorrang
                 try:
                     payload = klang.process(payload)
                     raop.audio(payload, play if flags & 0x1 else None)
