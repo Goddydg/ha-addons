@@ -293,7 +293,7 @@ class Spiegel:
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning" if not DEBUG else "info",
                "-fflags", "+nobuffer", "-probesize", "300000", "-analyzeduration", "300000",
                "-f", "mpegts", "-i", "pipe:0", "-an", "-c:v", "copy",
-               "-f", "hls", "-hls_time", "0.5", "-hls_list_size", "0",
+               "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
                "-hls_playlist_type", "event",
                "-hls_flags", "independent_segments+temp_file+program_date_time",
                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts",
@@ -501,7 +501,7 @@ async def uxplay_log(sp):
     VIDEO_SINK = (f"queue ! videoscale add-borders=true ! "
                   f"video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 ! videorate ! "
                   f"video/x-raw,framerate=60/1 ! videoconvert ! video/x-raw,format=I420 ! "
-                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=30 bitrate=6000 ! "
+                  f"x264enc tune=zerolatency speed-preset=superfast key-int-max=60 bitrate=6000 ! "
                   f"video/x-h264,profile=high ! h264parse config-interval=-1 ! mpegtsmux ! "
                   f"filesink location={VIDEO_FIFO} buffer-mode=unbuffered")
     cmd = ["uxplay", "-n", name, "-nh", "-p", port, "-nohold", "-d", "-m", mac,
@@ -564,8 +564,7 @@ async def http_server():
                 text = f.read()
         except FileNotFoundError:
             raise web.HTTPNotFound()
-        # Einstieg 1,5 s vor dem Ende (statt üblich 3 Abschnittslängen): weniger Verzögerung
-        text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-1.5,PRECISE=YES\n", 1)
+        # Einstieg wie bei Live-Sendungen üblich (3 Abschnitte vor dem Ende) – so lief es stabil und synchron
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
