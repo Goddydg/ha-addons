@@ -252,6 +252,12 @@ class Player:
             host = ATV_IP or info["address"]
             confs = await pyatv.scan(self.loop, hosts=[host], timeout=5)
             if not confs:
+                # manche Fernseher (z. B. Samsung) antworten nur auf die normale Netzwerk-Suche
+                alle = await pyatv.scan(self.loop, timeout=6)
+                confs = [c for c in alle if str(c.address) == host]
+                if not confs:
+                    log("Gefundene AirPlay-Geräte:", ", ".join(f"{c.name} ({c.address})" for c in alle))
+            if not confs:
                 status(f"Fehler: Apple TV unter {host} nicht gefunden")
                 return
             conf = confs[0]
