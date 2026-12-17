@@ -20,6 +20,7 @@ from pyatv.const import Protocol
 from pyatv.protocols.airplay import player as ap_player
 
 HLS_DIR = "/tmp/youtube"
+INFO_JSON = "/tmp/youtube_info.json"
 HTTP_PORT = int(os.environ.get("YOUTUBE_HTTP_PORT", "8098"))
 MAX_HOEHE = int(os.environ.get("YOUTUBE_MAX_HOEHE", "1080"))
 ATV_IP = os.environ.get("SPIEGEL_APPLE_TV_IP", "").strip()
@@ -89,7 +90,9 @@ def hole_adressen(url):
     if info.get("_type") == "playlist" and info.get("entries"):
         info = next(e for e in info["entries"] if e)
     teile = info.get("requested_formats") or [info]
-    quellen = [(f["url"], f.get("http_headers") or info.get("http_headers") or {}) for f in teile]
+    quellen = [f["format_id"] for f in teile]
+    with open(INFO_JSON, "w") as fh:
+        json.dump(ydl.sanitize_info(info), fh)
     v = teile[0]
     log(f"„{info.get('title')}“ – {v.get('format_id')} {v.get('width')}x{v.get('height')} "
         f"{v.get('vcodec')} / {teile[-1].get('acodec')}")
@@ -156,6 +159,7 @@ class Player:
         self.task = None
         self.lauf = None
         self.atv = None
+        self.lader = []
 
     def segmente(self):
         try:
@@ -187,19 +191,29 @@ class Player:
 
             shutil.rmtree(HLS_DIR, ignore_errors=True)
             os.makedirs(HLS_DIR, exist_ok=True)
+            # yt-dlp lädt Bild und Ton selbst (gleiche Verbindung wie beim Abrufen, Drosselung umgangen)
+            # und schreibt sie in Pipes, aus denen ffmpeg den HLS-Strom baut
+            self.lader = []
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info" if DEBUG else "error", "-nostdin"]
-            for q, hdr in quellen:
-                kopf = "".join(f"{k}: {v}\r\n" for k, v in hdr.items())
-                if kopf:
-                    cmd += ["-headers", kopf]
-                cmd += ["-reconnect", "1", "-reconnect_on_network_error", "1",
-                        "-reconnect_delay_max", "5", "-i", q]
+            lesen = []
+            for fid in quellen:
+                r, w = os.pipe()
+                self.lader.append(subprocess.Popen(
+                    ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
+                     "--quiet", "--no-warnings", "--js-runtimes", "node",
+                     "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
+                    stdin=subprocess.DEVNULL, stdout=w))
+                os.close(w)
+                lesen.append(r)
+                cmd += ["-i", f"pipe:{r}"]
             if len(quellen) > 1:
                 cmd += ["-map", "0:v:0", "-map", "1:a:0"]
             cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
                     "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
                     "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
-            self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, pass_fds=lesen)
+            for r in lesen:
+                os.close(r)
 
             beginn = time.monotonic()
             while self.segmente() < 2:
@@ -271,6 +285,10 @@ class Player:
                 except Exception:
                     self.ffmpeg.kill()
             self.ffmpeg = None
+        for p in self.lader:
+            if p.poll() is None:
+                p.kill()
+        self.lader = []
         AKTUELL = None
         self.lauf = None
         shutil.rmtree(HLS_DIR, ignore_errors=True)
