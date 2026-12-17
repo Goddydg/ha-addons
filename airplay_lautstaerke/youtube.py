@@ -259,7 +259,6 @@ class Player:
             info, conf = await self.suche(ziel)
             if conf is None:
                 return
-            host = str(conf.address)
             KOPPLUNG = await pyatv.pair(conf, Protocol.AirPlay, self.loop)
             await KOPPLUNG.begin()
             self.kopplung_ziel = ziel
@@ -359,6 +358,7 @@ class Player:
             info, conf = await self.suche(ziel)
             if conf is None:
                 return
+            host = str(conf.address)
             for proto, cred in info["credentials"].items():
                 try:
                     svc = conf.get_service(Protocol(proto))
