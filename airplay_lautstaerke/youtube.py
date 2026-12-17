@@ -79,13 +79,17 @@ def discovery():
 
 
 # ---------- yt-dlp ----------
-def hole_adressen(url):
+def hole_adressen(url, versuch=0):
     import yt_dlp
     fmt = (f"bv*[vcodec^=avc1][height<={MAX_HOEHE}]+ba[acodec^=mp4a]"
            f"/b[vcodec^=avc1][acodec^=mp4a][height<={MAX_HOEHE}]"
            f"/bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b")
     opts = {"format": fmt, "quiet": not DEBUG, "no_warnings": not DEBUG, "noplaylist": True,
             "js_runtimes": {"node": {}}, "skip_download": True}
+    # bei wiederholtem Versuch andere YouTube-Zugänge nehmen (403 kommt je nach Zugang mal vor)
+    clients = [None, ["tv", "web_safari"], ["web_safari", "mweb"], ["ios", "tv_simply"]]
+    if versuch and clients[versuch % len(clients)]:
+        opts["extractor_args"] = {"youtube": {"player_client": clients[versuch % len(clients)]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if info.get("_type") == "playlist" and info.get("entries"):
@@ -304,56 +308,72 @@ class Player:
             return
         self.task = self.loop.create_task(self._ablauf(url, ziel))
 
+    async def _laden(self, url, versuch):
+        """Adressen holen und Videostrom bauen. True = bereit, False = nochmal versuchen, None = aufgeben."""
+        try:
+            titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url, versuch)
+        except Exception as e:
+            msg = str(e).replace("\n", " ")[:180]
+            log("yt-dlp:", msg)
+            if versuch < 3:
+                return False
+            status(f"Fehler: Video nicht abrufbar ({msg})")
+            return None
+        pub(f"{TOPIC}/youtube/titel", titel[:250])
+
+        shutil.rmtree(HLS_DIR, ignore_errors=True)
+        os.makedirs(HLS_DIR, exist_ok=True)
+        # yt-dlp lädt Bild und Ton selbst (gleiche Verbindung wie beim Abrufen, Drosselung umgangen)
+        # und schreibt sie in Pipes, aus denen ffmpeg den HLS-Strom baut
+        self.lader = []
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info" if DEBUG else "error", "-nostdin"]
+        lesen = []
+        for fid in quellen:
+            r, w = os.pipe()
+            self.lader.append(subprocess.Popen(
+                ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
+                 "--quiet", "--no-warnings", "--js-runtimes", "node",
+                 "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
+                stdin=subprocess.DEVNULL, stdout=w))
+            os.close(w)
+            lesen.append(r)
+            cmd += ["-i", f"pipe:{r}"]
+        if len(quellen) > 1:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+                "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
+                "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
+        self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, pass_fds=lesen)
+        for r in lesen:
+            os.close(r)
+
+        beginn = time.monotonic()
+        while self.segmente() < 2:
+            if self.ffmpeg.poll() is not None and self.segmente() == 0:
+                return False
+            if time.monotonic() - beginn > 60:
+                return False
+            await asyncio.sleep(0.2)
+        return True
+
     async def _ablauf(self, url, ziel="kueche"):
         global AKTUELL
         try:
             status("lädt")
             pub(f"{TOPIC}/youtube/titel", "–")
-            try:
-                titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url)
-            except Exception as e:
-                msg = str(e).replace("\n", " ")[:180]
-                log("yt-dlp:", msg)
-                status(f"Fehler: Video nicht abrufbar ({msg})")
+            for versuch in range(4):
+                ok = await self._laden(url, versuch)
+                if ok:
+                    break
+                if ok is None:
+                    return
+                log(f"Laden fehlgeschlagen – neuer Versuch ({versuch + 2})")
+                await self._aufraeumen()
+            else:
+                await self._aufraeumen()
+                status("Fehler: Video ließ sich nicht laden")
                 return
-            pub(f"{TOPIC}/youtube/titel", titel[:250])
-
-            shutil.rmtree(HLS_DIR, ignore_errors=True)
-            os.makedirs(HLS_DIR, exist_ok=True)
-            # yt-dlp lädt Bild und Ton selbst (gleiche Verbindung wie beim Abrufen, Drosselung umgangen)
-            # und schreibt sie in Pipes, aus denen ffmpeg den HLS-Strom baut
-            self.lader = []
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info" if DEBUG else "error", "-nostdin"]
-            lesen = []
-            for fid in quellen:
-                r, w = os.pipe()
-                self.lader.append(subprocess.Popen(
-                    ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
-                     "--quiet", "--no-warnings", "--js-runtimes", "node",
-                     "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
-                    stdin=subprocess.DEVNULL, stdout=w))
-                os.close(w)
-                lesen.append(r)
-                cmd += ["-i", f"pipe:{r}"]
-            if len(quellen) > 1:
-                cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-            cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
-                    "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
-                    "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
-            self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, pass_fds=lesen)
-            for r in lesen:
-                os.close(r)
-
-            beginn = time.monotonic()
-            while self.segmente() < 2:
-                if self.ffmpeg.poll() is not None and self.segmente() == 0:
-                    status("Fehler: Video ließ sich nicht laden")
-                    return
-                if time.monotonic() - beginn > 60:
-                    status("Fehler: Laden dauert zu lange")
-                    return
-                await asyncio.sleep(0.2)
-            log(f"{self.segmente()} Abschnitte bereit nach {time.monotonic() - beginn:.1f} s")
+            log(f"{self.segmente()} Abschnitte bereit")
 
             info, conf = await self.suche(ziel)
             if conf is None:

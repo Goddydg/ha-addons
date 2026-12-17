@@ -1,5 +1,5 @@
 name: AirPlay Lautstärke-Empfänger
-version: "5.6.2"
+version: "5.6.3"
 slug: airplay_lautstaerke
 description: AirPlay-2-Lautsprecher für den Apple TV. Leitet den Ton zeitgenau per AirPlay an den Yamaha weiter und meldet die Lautstärke der Apple-Fernbedienung per MQTT an Home Assistant. Dazu ein Spiegel-Empfänger fürs iPhone – Bild auf den Apple TV, Ton auf den Yamaha. Außerdem YouTube-Links direkt auf den Apple TV (ohne Spiegeln, ohne Werbung).
 url: https://github.com/Goddydg/ha-addons
