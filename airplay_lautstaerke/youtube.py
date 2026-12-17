@@ -150,6 +150,8 @@ def _norm(t):
 
 # Räume, die kein Apple TV haben, sondern einen Fernseher mit eingebautem AirPlay
 AIRPLAY_TV = {"wohnzimmer": "samsungtv"}
+# so heißen sie in der AirPlay-Liste (falls die Adresse aus Home Assistant nicht passt)
+AIRPLAY_NAME = {"wohnzimmer": "samsung"}
 
 
 def finde_ziel(ziel):
@@ -171,6 +173,8 @@ def finde_ziel(ziel):
                 host = e.get("data", {}).get("host")
                 if host:
                     return {"address": host, "name": e.get("title") or ziel, "credentials": {}}
+    if z in AIRPLAY_NAME:
+        return {"address": "", "name": ziel, "credentials": {}}
     raise RuntimeError(f"Kein Fernseher für „{ziel}“ in Home Assistant gefunden")
 
 
@@ -250,11 +254,13 @@ class Player:
 
             info = finde_ziel(ziel)
             host = ATV_IP or info["address"]
-            confs = await pyatv.scan(self.loop, hosts=[host], timeout=5)
+            confs = await pyatv.scan(self.loop, hosts=[host], timeout=5) if host else []
             if not confs:
                 # manche Fernseher (z. B. Samsung) antworten nur auf die normale Netzwerk-Suche
-                alle = await pyatv.scan(self.loop, timeout=6)
+                alle = await pyatv.scan(self.loop, timeout=12)
                 confs = [c for c in alle if str(c.address) == host]
+                if not confs and _norm(ziel) in AIRPLAY_NAME:
+                    confs = [c for c in alle if AIRPLAY_NAME[_norm(ziel)] in (c.name or "").lower()]
                 if not confs:
                     log("Gefundene AirPlay-Geräte:", ", ".join(f"{c.name} ({c.address})" for c in alle))
             if not confs:
@@ -274,9 +280,10 @@ class Player:
                         svc.enabled = False
                     except Exception:
                         pass
+            log(f"Gefunden: {conf.name} ({conf.address})")
             self.atv = await pyatv.connect(conf, self.loop)
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect((host, 7000))
+            s.connect((str(conf.address), 7000))
             ip = s.getsockname()[0]
             s.close()
             self.lauf = Lauf()
