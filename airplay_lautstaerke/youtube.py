@@ -154,6 +154,21 @@ AIRPLAY_TV = {"wohnzimmer": "samsungtv"}
 AIRPLAY_NAME = {"wohnzimmer": "samsung"}
 
 
+def wecken(mac, host=None):
+    """Wake-on-LAN-Paket (wie das iPhone es schickt, wenn man einen schlafenden Fernseher antippt)."""
+    m = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    paket = b"\xff" * 6 + m * 16
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    for ziel in ["255.255.255.255"] + ([host.rsplit(".", 1)[0] + ".255"] if host else []):
+        for port in (9, 7):
+            try:
+                s.sendto(paket, (ziel, port))
+            except OSError:
+                pass
+    s.close()
+
+
 def finde_ziel(ziel):
     """Adresse und Kopplungsdaten des Ziel-Fernsehers aus Home Assistant.
     Apple TVs werden über den Namen ihrer Apple-TV-Integration gefunden (Küche, Terrasse, Schlafzimmer …),
@@ -172,7 +187,8 @@ def finde_ziel(ziel):
             if e.get("domain") == AIRPLAY_TV[z]:
                 host = e.get("data", {}).get("host")
                 if host:
-                    return {"address": host, "name": e.get("title") or ziel, "credentials": {}}
+                    return {"address": host, "name": e.get("title") or ziel, "credentials": {},
+                            "mac": e.get("data", {}).get("mac")}
     if z in AIRPLAY_NAME:
         return {"address": "", "name": ziel, "credentials": {}}
     raise RuntimeError(f"Kein Fernseher für „{ziel}“ in Home Assistant gefunden")
@@ -255,6 +271,17 @@ class Player:
             info = finde_ziel(ziel)
             host = ATV_IP or info["address"]
             confs = await pyatv.scan(self.loop, hosts=[host], timeout=5) if host else []
+            if not confs and info.get("mac"):
+                # schlafenden Fernseher wecken und warten, bis er sich im Netz meldet
+                log(f"Wecke {info['name']} ({info['mac']})")
+                status("weckt Fernseher")
+                for _ in range(6):
+                    wecken(info["mac"], host)
+                    await asyncio.sleep(2)
+                    confs = await pyatv.scan(self.loop, hosts=[host], timeout=3)
+                    if confs:
+                        break
+                status("lädt")
             if not confs:
                 # manche Fernseher (z. B. Samsung) antworten nur auf die normale Netzwerk-Suche
                 alle = await pyatv.scan(self.loop, timeout=12)
