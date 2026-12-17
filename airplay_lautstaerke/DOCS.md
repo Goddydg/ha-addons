@@ -50,3 +50,7 @@ ihn per AirPlay auf dem Küchen-Apple-TV abspielen. Das iPhone ist danach frei, 
 Ab 5.5.0 auch für andere Räume: `{"url": "...", "ziel": "wohnzimmer"}` an `<topic>/youtube/play`.
 Apple TVs werden über den Namen ihrer Apple-TV-Integration gefunden (z. B. „terrasse“, „schlafzimmer“),
 das Wohnzimmer über den Samsung (eingebautes AirPlay). Ohne `ziel` gilt die Küche.
+
+Kopplung mit Fernsehern, die einen Code verlangen (ab 5.6.0): Raum an `<topic>/youtube/koppeln` schicken
+(z. B. `wohnzimmer`), der Fernseher zeigt einen Code, diesen an `<topic>/youtube/code` schicken.
+Die Kopplung wird in der App gespeichert.

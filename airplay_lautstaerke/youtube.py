@@ -108,6 +108,7 @@ class Lauf:
 
 
 AKTUELL = None
+KOPPLUNG = None
 
 
 async def _warten(self):
@@ -152,6 +153,24 @@ def _norm(t):
 AIRPLAY_TV = {"wohnzimmer": "samsungtv"}
 # so heißen sie in der AirPlay-Liste (falls die Adresse aus Home Assistant nicht passt)
 AIRPLAY_NAME = {"wohnzimmer": "samsung"}
+
+
+KOPPLUNG_DATEI = "/data/airplay_kopplungen.json"
+
+
+def kopplungen():
+    try:
+        with open(KOPPLUNG_DATEI) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def kopplung_speichern(ziel, cred):
+    k = kopplungen()
+    k[_norm(ziel)] = cred
+    with open(KOPPLUNG_DATEI, "w") as f:
+        json.dump(k, f)
 
 
 def wecken(mac, host=None):
@@ -202,6 +221,75 @@ class Player:
         self.lauf = None
         self.atv = None
         self.lader = []
+
+    async def suche(self, ziel):
+        """Ziel aus Home Assistant holen, ggf. wecken und im Netz finden."""
+        info = finde_ziel(ziel)
+        host = (ATV_IP if _norm(ziel) == "kueche" else "") or info["address"]
+        confs = await pyatv.scan(self.loop, hosts=[host], timeout=5) if host else []
+        if not confs and info.get("mac"):
+            # schlafenden Fernseher wecken und warten, bis er sich im Netz meldet
+            log(f"Wecke {info['name']} ({info['mac']})")
+            status("weckt Fernseher")
+            for _ in range(6):
+                wecken(info["mac"], host)
+                await asyncio.sleep(2)
+                confs = await pyatv.scan(self.loop, hosts=[host], timeout=3)
+                if confs:
+                    break
+            status("lädt")
+        if not confs:
+            # manche Fernseher (z. B. Samsung) antworten nur auf die normale Netzwerk-Suche
+            alle = await pyatv.scan(self.loop, timeout=12)
+            confs = [c for c in alle if str(c.address) == host]
+            if not confs and _norm(ziel) in AIRPLAY_NAME:
+                confs = [c for c in alle if AIRPLAY_NAME[_norm(ziel)] in (c.name or "").lower()]
+            if not confs:
+                log("Gefundene AirPlay-Geräte:", ", ".join(f"{c.name} ({c.address})" for c in alle))
+        if not confs:
+            status(f"Fehler: Fernseher unter {host} nicht gefunden")
+            return info, None
+        conf = confs[0]
+        return info, conf
+
+    async def koppeln(self, ziel):
+        """Kopplung starten: der Fernseher zeigt einen Code, der per MQTT <topic>/youtube/code kommt."""
+        global KOPPLUNG
+        try:
+            info, conf = await self.suche(ziel)
+            if conf is None:
+                return
+            host = str(conf.address)
+            KOPPLUNG = await pyatv.pair(conf, Protocol.AirPlay, self.loop)
+            await KOPPLUNG.begin()
+            self.kopplung_ziel = ziel
+            status(f"Kopplung: Code vom Fernseher ({info['name']}) eingeben")
+        except Exception as e:
+            log("Kopplung:", repr(e))
+            status(f"Fehler beim Koppeln: {repr(e)[:150]}")
+
+    async def code(self, pin):
+        global KOPPLUNG
+        if KOPPLUNG is None:
+            status("Fehler: keine Kopplung gestartet")
+            return
+        try:
+            KOPPLUNG.pin(int(pin))
+            await KOPPLUNG.finish()
+            if KOPPLUNG.has_paired:
+                kopplung_speichern(self.kopplung_ziel, KOPPLUNG.service.credentials)
+                status(f"gekoppelt ({self.kopplung_ziel})")
+            else:
+                status("Fehler: Kopplung fehlgeschlagen")
+        except Exception as e:
+            log("Kopplung:", repr(e))
+            status(f"Fehler beim Koppeln: {repr(e)[:150]}")
+        finally:
+            try:
+                await KOPPLUNG.close()
+            except Exception:
+                pass
+            KOPPLUNG = None
 
     def segmente(self):
         try:
@@ -268,32 +356,9 @@ class Player:
                 await asyncio.sleep(0.2)
             log(f"{self.segmente()} Abschnitte bereit nach {time.monotonic() - beginn:.1f} s")
 
-            info = finde_ziel(ziel)
-            host = ATV_IP or info["address"]
-            confs = await pyatv.scan(self.loop, hosts=[host], timeout=5) if host else []
-            if not confs and info.get("mac"):
-                # schlafenden Fernseher wecken und warten, bis er sich im Netz meldet
-                log(f"Wecke {info['name']} ({info['mac']})")
-                status("weckt Fernseher")
-                for _ in range(6):
-                    wecken(info["mac"], host)
-                    await asyncio.sleep(2)
-                    confs = await pyatv.scan(self.loop, hosts=[host], timeout=3)
-                    if confs:
-                        break
-                status("lädt")
-            if not confs:
-                # manche Fernseher (z. B. Samsung) antworten nur auf die normale Netzwerk-Suche
-                alle = await pyatv.scan(self.loop, timeout=12)
-                confs = [c for c in alle if str(c.address) == host]
-                if not confs and _norm(ziel) in AIRPLAY_NAME:
-                    confs = [c for c in alle if AIRPLAY_NAME[_norm(ziel)] in (c.name or "").lower()]
-                if not confs:
-                    log("Gefundene AirPlay-Geräte:", ", ".join(f"{c.name} ({c.address})" for c in alle))
-            if not confs:
-                status(f"Fehler: Apple TV unter {host} nicht gefunden")
+            info, conf = await self.suche(ziel)
+            if conf is None:
                 return
-            conf = confs[0]
             for proto, cred in info["credentials"].items():
                 try:
                     svc = conf.get_service(Protocol(proto))
@@ -301,6 +366,9 @@ class Player:
                         svc.credentials = cred
                 except ValueError:
                     pass
+            eigene = kopplungen().get(_norm(ziel))
+            if eigene and conf.get_service(Protocol.AirPlay) is not None:
+                conf.get_service(Protocol.AirPlay).credentials = eigene
             for svc in conf.services:
                 if svc.protocol != Protocol.AirPlay:
                     try:
@@ -412,6 +480,7 @@ async def mqtt_befehle(player):
     while True:
         proc = await asyncio.create_subprocess_exec(
             "mosquitto_sub", *mqtt_args(), "-v", "-t", f"{TOPIC}/youtube/play", "-t", f"{TOPIC}/youtube/stop",
+            "-t", f"{TOPIC}/youtube/koppeln", "-t", f"{TOPIC}/youtube/code",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         async for raw in proc.stdout:
             line = raw.decode(errors="replace").strip()
@@ -420,6 +489,13 @@ async def mqtt_befehle(player):
             else:
                 topic, msg = line, ""
             msg = msg.strip()
+            if topic.endswith("/koppeln"):
+                log("Kopplung für", msg or "wohnzimmer")
+                await player.koppeln(msg or "wohnzimmer")
+                continue
+            if topic.endswith("/code"):
+                await player.code(msg.strip())
+                continue
             if topic.endswith("/stop"):
                 log("Stopp per MQTT")
                 await player.beenden()
