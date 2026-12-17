@@ -20,6 +20,9 @@ SPIEGEL_NAME="$(json_str spiegel_name "$OPTS")";    [ -n "$SPIEGEL_NAME" ] || SP
 SPIEGEL_GROESSE="$(json_str spiegel_aufloesung "$OPTS")"; [ -n "$SPIEGEL_GROESSE" ] || SPIEGEL_GROESSE="1280x720"
 SPIEGEL_STANDARD_VERZOEGERUNG="$(json_raw spiegel_standard_verzoegerung "$OPTS")"; [ -n "$SPIEGEL_STANDARD_VERZOEGERUNG" ] || SPIEGEL_STANDARD_VERZOEGERUNG=4.0
 SPIEGEL_APPLE_TV_IP="$(json_str spiegel_apple_tv_ip "$OPTS")"
+YOUTUBE="$(json_raw youtube "$OPTS")";              [ -n "$YOUTUBE" ] || YOUTUBE=true
+YOUTUBE_MAX_HOEHE="$(json_str youtube_max_hoehe "$OPTS")"; [ -n "$YOUTUBE_MAX_HOEHE" ] || YOUTUBE_MAX_HOEHE="$(json_raw youtube_max_hoehe "$OPTS")"; [ -n "$YOUTUBE_MAX_HOEHE" ] || YOUTUBE_MAX_HOEHE=1080
+export YOUTUBE_MAX_HOEHE
 export SPIEGEL_NAME SPIEGEL_GROESSE SPIEGEL_STANDARD_VERZOEGERUNG SPIEGEL_APPLE_TV_IP
 
 # Versatz: zuletzt per Schieberegler gesetzter Wert hat Vorrang vor der Option.
@@ -129,6 +132,16 @@ fi
 if [ "$SPIEGEL" = "true" ] && [ "$FWD" = 1 ]; then
   /spiegel_versatz_listener.sh &
   ( while true; do /spiegel.py; echo "Spiegel-Empfänger neu gestartet"; sleep 3; done ) &
+fi
+if [ "$YOUTUBE" = "true" ]; then
+  (
+    # yt-dlp aktuell halten (YouTube ändert öfter etwas) – schlägt das fehl, läuft die eingebaute Version
+    echo "Aktualisiere yt-dlp …"
+    /opt/venv/bin/pip install -q --no-cache-dir -U "yt-dlp[default]" >/dev/null 2>&1 \
+      && echo "yt-dlp $(/opt/venv/bin/python3 -c 'import yt_dlp; print(yt_dlp.version.__version__)')" \
+      || echo "yt-dlp-Aktualisierung fehlgeschlagen, nutze eingebaute Version"
+    while true; do /youtube.py; echo "YouTube-Dienst neu gestartet"; sleep 3; done
+  ) &
 fi
 
 set +e

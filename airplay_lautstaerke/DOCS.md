@@ -34,3 +34,15 @@ Bildschirmsynchronisierung vom iPhone an (UxPlay):
 - Feinausgleich per MQTT `<topic>/spiegel_versatz/set` (Sekunden, positiv = Ton früher).
 - Zustand per MQTT: `<topic>/spiegel/status` (an/aus), gemessene Verzögerung unter `<topic>/spiegel/verzoegerung`.
 - Während der Spiegelung hat ihr Ton Vorrang vor dem Apple-TV-Ton.
+
+## YouTube direkt auf den Apple TV (ab 5.4.0)
+
+YouTube-Link per MQTT an `<topic>/youtube/play` schicken: Die App holt Bild und Ton mit yt-dlp
+(H.264 bis `youtube_max_hoehe`, AAC), setzt sie ohne Umrechnen zu einem Videostrom zusammen und lässt
+ihn per AirPlay auf dem Küchen-Apple-TV abspielen. Das iPhone ist danach frei, Werbung gibt es keine.
+
+- Ton über die Tonausgabe des Apple TV („Küche Ton“ → Yamaha), Pause/Spulen mit der Apple-Fernbedienung.
+- Beenden: Fernbedienung oder MQTT `<topic>/youtube/stop`.
+- Zustand unter `<topic>/youtube/status` (aus / lädt / läuft / Fehler: …), Titel unter `<topic>/youtube/titel`
+  (beide auch als Sensoren per MQTT-Discovery).
+- yt-dlp wird bei jedem Start der App aktualisiert.

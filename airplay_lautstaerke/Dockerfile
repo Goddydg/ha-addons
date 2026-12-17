@@ -56,6 +56,11 @@ ARG PYATV_REF=8848ad3fd9ae46b8eb733bfc667b536a28f04c5a
 RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir "https://github.com/postlund/pyatv/archive/${PYATV_REF}.tar.gz"
 
-COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh spiegel.py spiegel_versatz_listener.sh /
-RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh /spiegel.py /spiegel_versatz_listener.sh
+# ---------- YouTube direkt auf den Apple TV (ab 5.4.0) ----------
+# yt-dlp braucht für YouTube eine JavaScript-Laufzeit (Node.js); wird beim Start der App aktualisiert
+RUN apk add --no-cache nodejs \
+ && /opt/venv/bin/pip install --no-cache-dir "yt-dlp[default]"
+
+COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh spiegel.py spiegel_versatz_listener.sh youtube.py /
+RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh /spiegel.py /spiegel_versatz_listener.sh /youtube.py
 ENTRYPOINT ["/start.sh"]

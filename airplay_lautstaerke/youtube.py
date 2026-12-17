@@ -1,0 +1,367 @@
+#!/opt/venv/bin/python3
+"""
+YouTube auf den Küchen-Apple-TV – ohne Spiegeln, ohne Werbung.
+
+Home Assistant schickt einen YouTube-Link per MQTT an <topic>/youtube/play.
+Dieser Dienst
+  1. holt mit yt-dlp die Adressen von Bild (H.264) und Ton (AAC),
+  2. setzt beides mit ffmpeg ohne Umrechnen zu einem HLS-Videostrom zusammen
+     (läuft schneller als Echtzeit, Vorspulen geht im schon geladenen Teil),
+  3. lässt ihn per AirPlay (pyatv, Kopplung aus Home Assistant) auf dem Apple TV abspielen.
+Der Ton läuft dabei über die Tonausgabe des Apple TV („Küche Ton“ → Yamaha).
+Steuern (Pause, Spulen, Beenden) mit der Apple-Fernbedienung, oder per MQTT <topic>/youtube/stop.
+Zustand unter <topic>/youtube/status, Titel unter <topic>/youtube/titel.
+"""
+import asyncio, json, os, shutil, signal, socket, subprocess, sys, time
+
+from aiohttp import web
+import pyatv
+from pyatv.const import Protocol
+from pyatv.protocols.airplay import player as ap_player
+
+HLS_DIR = "/tmp/youtube"
+HTTP_PORT = int(os.environ.get("YOUTUBE_HTTP_PORT", "8098"))
+MAX_HOEHE = int(os.environ.get("YOUTUBE_MAX_HOEHE", "1080"))
+ATV_IP = os.environ.get("SPIEGEL_APPLE_TV_IP", "").strip()
+HA_STORAGE = "/homeassistant/.storage/core.config_entries"
+DEBUG = os.environ.get("RAOP_DEBUG", "0") not in ("", "0")
+_ERR = sys.__stderr__
+
+
+def log(*a):
+    print("[YouTube]", *a, file=_ERR, flush=True)
+
+
+def mqtt_env():
+    env = {}
+    with open("/tmp/mqtt.env") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                env[k] = v.strip("'")
+    return env
+
+
+ENV = mqtt_env()
+TOPIC = ENV["TOPIC"]
+
+
+def mqtt_args():
+    return ["-h", "127.0.0.1", "-p", ENV["MQTT_PORT"], "-u", ENV["MQTT_USER"], "-P", ENV["MQTT_PASS"]]
+
+
+def pub(topic, msg, retain=True):
+    cmd = ["mosquitto_pub", *mqtt_args(), "-t", topic, "-m", str(msg)]
+    if retain:
+        cmd.insert(1, "-r")
+    try:
+        subprocess.run(cmd, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log("MQTT fehlgeschlagen:", e)
+
+
+def status(text):
+    log("Status:", text)
+    pub(f"{TOPIC}/youtube/status", text)
+
+
+def discovery():
+    """Statusanzeige als Sensor in Home Assistant (MQTT-Discovery)."""
+    dev = {"identifiers": ["airplay_lautstaerke_kueche"], "name": "Küche AirPlay-Empfänger",
+           "manufacturer": "Goddydg/ha-addons"}
+    for key, name, icon in (("status", "YouTube Küche Status", "mdi:youtube"),
+                            ("titel", "YouTube Küche Titel", "mdi:filmstrip")):
+        cfg = {"name": name, "unique_id": f"kueche_youtube_{key}", "object_id": f"youtube_kueche_{key}",
+               "state_topic": f"{TOPIC}/youtube/{key}", "icon": icon, "device": dev}
+        pub(f"homeassistant/sensor/kueche_youtube_{key}/config", json.dumps(cfg))
+
+
+# ---------- yt-dlp ----------
+def hole_adressen(url):
+    import yt_dlp
+    fmt = (f"bv*[vcodec^=avc1][height<={MAX_HOEHE}]+ba[acodec^=mp4a]"
+           f"/b[vcodec^=avc1][acodec^=mp4a][height<={MAX_HOEHE}]"
+           f"/bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b")
+    opts = {"format": fmt, "quiet": not DEBUG, "no_warnings": not DEBUG, "noplaylist": True,
+            "js_runtimes": {"node": {}}, "skip_download": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next(e for e in info["entries"] if e)
+    teile = info.get("requested_formats") or [info]
+    quellen = [(f["url"], f.get("http_headers") or info.get("http_headers") or {}) for f in teile]
+    v = teile[0]
+    log(f"„{info.get('title')}“ – {v.get('format_id')} {v.get('width')}x{v.get('height')} "
+        f"{v.get('vcodec')} / {teile[-1].get('acodec')}")
+    return info.get("title") or url, quellen
+
+
+# ---------- Wiedergabe auf dem Apple TV ----------
+class Lauf:
+    def __init__(self):
+        self.stop = asyncio.Event()
+        self.segmente_geholt = 0
+
+
+AKTUELL = None
+
+
+async def _warten(self):
+    """Verbindung zum Apple TV offen halten, bis er die Wiedergabe beendet."""
+    w = AKTUELL
+    proto = self.stream_protocol
+    zustand = None
+    beginn = time.monotonic()
+    gespielt = False
+    while w is not None and not w.stop.is_set():
+        if w.segmente_geholt == 0 and time.monotonic() - beginn > 20:
+            log("Apple TV holt nach 20 s noch keine Videodaten")
+            break
+        try:
+            neu = proto.playbackState() if hasattr(proto, "playbackState") else None
+        except Exception:
+            neu = None
+        if neu != zustand:
+            log(f"Apple TV: {neu}")
+            zustand = neu
+        if neu in ("playing", "paused"):
+            gespielt = True
+        if neu == "stopped" and (gespielt or time.monotonic() - beginn > 10):
+            break
+        try:
+            await asyncio.wait_for(w.stop.wait(), 0.5)
+        except asyncio.TimeoutError:
+            pass
+
+
+ap_player.AirPlayPlayer._wait_for_media_to_end = _warten
+
+
+def ha_apple_tv():
+    with open(HA_STORAGE) as f:
+        entries = json.load(f)["data"]["entries"]
+    atvs = [e for e in entries if e.get("domain") == "apple_tv" and not e.get("disabled_by")]
+    if not atvs:
+        raise RuntimeError("Keine Apple-TV-Integration in Home Assistant gefunden")
+    e = atvs[0]
+    data = e.get("data", {})
+    return {"address": data.get("address"), "name": e.get("title"),
+            "credentials": {int(k): v for k, v in (data.get("credentials") or {}).items()}}
+
+
+class Player:
+    def __init__(self, loop):
+        self.loop = loop
+        self.ffmpeg = None
+        self.task = None
+        self.lauf = None
+        self.atv = None
+
+    def segmente(self):
+        try:
+            with open(f"{HLS_DIR}/live.m3u8") as f:
+                return sum(1 for l in f if l.startswith("#EXTINF"))
+        except FileNotFoundError:
+            return 0
+
+    async def starten(self, url):
+        await self.beenden(melden=False)
+        if os.path.exists("/tmp/spiegel_aktiv"):
+            status("Fehler: iPhone-Spiegelung läuft gerade")
+            return
+        self.task = self.loop.create_task(self._ablauf(url))
+
+    async def _ablauf(self, url):
+        global AKTUELL
+        try:
+            status("lädt")
+            pub(f"{TOPIC}/youtube/titel", "–")
+            try:
+                titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url)
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:180]
+                log("yt-dlp:", msg)
+                status(f"Fehler: Video nicht abrufbar ({msg})")
+                return
+            pub(f"{TOPIC}/youtube/titel", titel[:250])
+
+            shutil.rmtree(HLS_DIR, ignore_errors=True)
+            os.makedirs(HLS_DIR, exist_ok=True)
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info" if DEBUG else "error", "-nostdin"]
+            for q, hdr in quellen:
+                kopf = "".join(f"{k}: {v}\r\n" for k, v in hdr.items())
+                if kopf:
+                    cmd += ["-headers", kopf]
+                cmd += ["-reconnect", "1", "-reconnect_on_network_error", "1",
+                        "-reconnect_delay_max", "5", "-i", q]
+            if len(quellen) > 1:
+                cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+            cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+                    "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
+                    "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
+            self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+
+            beginn = time.monotonic()
+            while self.segmente() < 2:
+                if self.ffmpeg.poll() is not None and self.segmente() == 0:
+                    status("Fehler: Video ließ sich nicht laden")
+                    return
+                if time.monotonic() - beginn > 60:
+                    status("Fehler: Laden dauert zu lange")
+                    return
+                await asyncio.sleep(0.2)
+            log(f"{self.segmente()} Abschnitte bereit nach {time.monotonic() - beginn:.1f} s")
+
+            info = ha_apple_tv()
+            host = ATV_IP or info["address"]
+            confs = await pyatv.scan(self.loop, hosts=[host], timeout=5)
+            if not confs:
+                status(f"Fehler: Apple TV unter {host} nicht gefunden")
+                return
+            conf = confs[0]
+            for proto, cred in info["credentials"].items():
+                try:
+                    svc = conf.get_service(Protocol(proto))
+                    if svc is not None:
+                        svc.credentials = cred
+                except ValueError:
+                    pass
+            for svc in conf.services:
+                if svc.protocol != Protocol.AirPlay:
+                    try:
+                        svc.enabled = False
+                    except Exception:
+                        pass
+            self.atv = await pyatv.connect(conf, self.loop)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((host, 7000))
+            ip = s.getsockname()[0]
+            s.close()
+            self.lauf = Lauf()
+            AKTUELL = self.lauf
+            status("läuft")
+            log(f"Video an {info['name']} ({host}): http://{ip}:{HTTP_PORT}/live.m3u8")
+            await self.atv.stream.play_url(f"http://{ip}:{HTTP_PORT}/live.m3u8")
+            log("Wiedergabe auf dem Apple TV beendet")
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log("Fehler:", repr(e))
+            status(f"Fehler: {repr(e)[:180]}")
+            await self._aufraeumen()
+            return
+        await self._aufraeumen()
+        status("aus")
+
+    async def _aufraeumen(self):
+        global AKTUELL
+        if self.lauf is not None:
+            self.lauf.stop.set()
+        if self.atv is not None:
+            try:
+                self.atv.close()
+            except Exception:
+                pass
+            self.atv = None
+        if self.ffmpeg is not None:
+            if self.ffmpeg.poll() is None:
+                self.ffmpeg.terminate()
+                try:
+                    self.ffmpeg.wait(3)
+                except Exception:
+                    self.ffmpeg.kill()
+            self.ffmpeg = None
+        AKTUELL = None
+        self.lauf = None
+        shutil.rmtree(HLS_DIR, ignore_errors=True)
+
+    async def beenden(self, melden=True):
+        t = self.task
+        self.task = None
+        if self.lauf is not None:
+            self.lauf.stop.set()
+        if self.atv is not None:
+            try:
+                self.atv.stream.stop()
+            except Exception:
+                pass
+        if t is not None and not t.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(t), 4)
+            except Exception:
+                t.cancel()
+        await self._aufraeumen()
+        if melden:
+            status("aus")
+
+
+async def http_server(player):
+    async def playlist(request):
+        try:
+            with open(f"{HLS_DIR}/live.m3u8") as f:
+                text = f.read()
+        except FileNotFoundError:
+            raise web.HTTPNotFound()
+        # von vorne beginnen, nicht am „Live“-Ende des noch wachsenden Stroms
+        if "#EXT-X-START" not in text:
+            text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n", 1)
+        return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
+                            headers={"Cache-Control": "no-cache"})
+
+    async def segment(request):
+        name = request.match_info["name"]
+        if "/" in name or not name.endswith(".ts"):
+            raise web.HTTPNotFound()
+        path = f"{HLS_DIR}/{name}"
+        if not os.path.exists(path):
+            raise web.HTTPNotFound()
+        if player.lauf is not None:
+            player.lauf.segmente_geholt += 1
+        return web.FileResponse(path, headers={"Content-Type": "video/mp2t", "Cache-Control": "no-cache"})
+
+    app = web.Application()
+    app.router.add_get("/live.m3u8", playlist)
+    app.router.add_get("/{name}", segment)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", HTTP_PORT).start()
+    log(f"Videostrom-Server auf Port {HTTP_PORT}")
+
+
+async def mqtt_befehle(player):
+    while True:
+        proc = await asyncio.create_subprocess_exec(
+            "mosquitto_sub", *mqtt_args(), "-v", "-t", f"{TOPIC}/youtube/play", "-t", f"{TOPIC}/youtube/stop",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        async for raw in proc.stdout:
+            line = raw.decode(errors="replace").strip()
+            if " " in line:
+                topic, msg = line.split(" ", 1)
+            else:
+                topic, msg = line, ""
+            msg = msg.strip()
+            if topic.endswith("/stop"):
+                log("Stopp per MQTT")
+                await player.beenden()
+            elif msg.startswith("http"):
+                log("Neuer Link:", msg)
+                await player.starten(msg)
+            elif msg:
+                log("Ignoriert (kein Link):", msg[:100])
+        await proc.wait()
+        await asyncio.sleep(5)
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    player = Player(loop)
+    discovery()
+    status("aus")
+    pub(f"{TOPIC}/youtube/titel", "–")
+    await http_server(player)
+    await mqtt_befehle(player)
+
+
+if __name__ == "__main__":
+    sys.stdout = open(os.devnull, "w")
+    asyncio.run(main())
