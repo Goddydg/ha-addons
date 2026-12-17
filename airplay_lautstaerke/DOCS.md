@@ -46,3 +46,7 @@ ihn per AirPlay auf dem Küchen-Apple-TV abspielen. Das iPhone ist danach frei, 
 - Zustand unter `<topic>/youtube/status` (aus / lädt / läuft / Fehler: …), Titel unter `<topic>/youtube/titel`
   (beide auch als Sensoren per MQTT-Discovery).
 - yt-dlp wird bei jedem Start der App aktualisiert.
+
+Ab 5.5.0 auch für andere Räume: `{"url": "...", "ziel": "wohnzimmer"}` an `<topic>/youtube/play`.
+Apple TVs werden über den Namen ihrer Apple-TV-Integration gefunden (z. B. „terrasse“, „schlafzimmer“),
+das Wohnzimmer über den Samsung (eingebautes AirPlay). Ohne `ziel` gilt die Küche.

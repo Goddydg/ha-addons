@@ -2,7 +2,8 @@
 """
 YouTube auf den Küchen-Apple-TV – ohne Spiegeln, ohne Werbung.
 
-Home Assistant schickt einen YouTube-Link per MQTT an <topic>/youtube/play.
+Home Assistant schickt einen YouTube-Link per MQTT an <topic>/youtube/play – entweder nur den Link
+(dann Küche) oder {"url": "...", "ziel": "wohnzimmer"} für einen anderen Raum.
 Dieser Dienst
   1. holt mit yt-dlp die Adressen von Bild (H.264) und Ton (AAC),
   2. setzt beides mit ffmpeg ohne Umrechnen zu einem HLS-Videostrom zusammen
@@ -140,16 +141,37 @@ async def _warten(self):
 ap_player.AirPlayPlayer._wait_for_media_to_end = _warten
 
 
-def ha_apple_tv():
+def _norm(t):
+    t = (t or "").lower().strip()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss"), (" ", ""), ("-", "")):
+        t = t.replace(a, b)
+    return t
+
+
+# Räume, die kein Apple TV haben, sondern einen Fernseher mit eingebautem AirPlay
+AIRPLAY_TV = {"wohnzimmer": "samsungtv"}
+
+
+def finde_ziel(ziel):
+    """Adresse und Kopplungsdaten des Ziel-Fernsehers aus Home Assistant.
+    Apple TVs werden über den Namen ihrer Apple-TV-Integration gefunden (Küche, Terrasse, Schlafzimmer …),
+    Fernseher mit eingebautem AirPlay über ihre eigene Integration (Wohnzimmer → Samsung)."""
     with open(HA_STORAGE) as f:
-        entries = json.load(f)["data"]["entries"]
-    atvs = [e for e in entries if e.get("domain") == "apple_tv" and not e.get("disabled_by")]
-    if not atvs:
-        raise RuntimeError("Keine Apple-TV-Integration in Home Assistant gefunden")
-    e = atvs[0]
-    data = e.get("data", {})
-    return {"address": data.get("address"), "name": e.get("title"),
-            "credentials": {int(k): v for k, v in (data.get("credentials") or {}).items()}}
+        entries = [e for e in json.load(f)["data"]["entries"] if not e.get("disabled_by")]
+    z = _norm(ziel) or "kueche"
+    atvs = [e for e in entries if e.get("domain") == "apple_tv"]
+    for e in atvs:
+        if _norm(e.get("title")).startswith(z):
+            data = e.get("data", {})
+            return {"address": data.get("address"), "name": e.get("title"),
+                    "credentials": {int(k): v for k, v in (data.get("credentials") or {}).items()}}
+    if z in AIRPLAY_TV:
+        for e in entries:
+            if e.get("domain") == AIRPLAY_TV[z]:
+                host = e.get("data", {}).get("host")
+                if host:
+                    return {"address": host, "name": e.get("title") or ziel, "credentials": {}}
+    raise RuntimeError(f"Kein Fernseher für „{ziel}“ in Home Assistant gefunden")
 
 
 class Player:
@@ -168,14 +190,14 @@ class Player:
         except FileNotFoundError:
             return 0
 
-    async def starten(self, url):
+    async def starten(self, url, ziel="kueche"):
         await self.beenden(melden=False)
-        if os.path.exists("/tmp/spiegel_aktiv"):
+        if _norm(ziel) == "kueche" and os.path.exists("/tmp/spiegel_aktiv"):
             status("Fehler: iPhone-Spiegelung läuft gerade")
             return
-        self.task = self.loop.create_task(self._ablauf(url))
+        self.task = self.loop.create_task(self._ablauf(url, ziel))
 
-    async def _ablauf(self, url):
+    async def _ablauf(self, url, ziel="kueche"):
         global AKTUELL
         try:
             status("lädt")
@@ -226,7 +248,7 @@ class Player:
                 await asyncio.sleep(0.2)
             log(f"{self.segmente()} Abschnitte bereit nach {time.monotonic() - beginn:.1f} s")
 
-            info = ha_apple_tv()
+            info = finde_ziel(ziel)
             host = ATV_IP or info["address"]
             confs = await pyatv.scan(self.loop, hosts=[host], timeout=5)
             if not confs:
@@ -253,7 +275,7 @@ class Player:
             s.close()
             self.lauf = Lauf()
             AKTUELL = self.lauf
-            status("läuft")
+            status("läuft" if _norm(ziel) == "kueche" else f"läuft ({info['name']})")
             log(f"Video an {info['name']} ({host}): http://{ip}:{HTTP_PORT}/live.m3u8")
             await self.atv.stream.play_url(f"http://{ip}:{HTTP_PORT}/live.m3u8")
             log("Wiedergabe auf dem Apple TV beendet")
@@ -361,6 +383,17 @@ async def mqtt_befehle(player):
             if topic.endswith("/stop"):
                 log("Stopp per MQTT")
                 await player.beenden()
+            elif msg.startswith("{"):
+                try:
+                    d = json.loads(msg)
+                    url, ziel = str(d.get("url", "")).strip(), str(d.get("ziel") or "kueche")
+                except Exception:
+                    url, ziel = "", ""
+                if url.startswith("http"):
+                    log(f"Neuer Link für {ziel}:", url)
+                    await player.starten(url, ziel)
+                else:
+                    log("Ignoriert (kein Link):", msg[:100])
             elif msg.startswith("http"):
                 log("Neuer Link:", msg)
                 await player.starten(msg)

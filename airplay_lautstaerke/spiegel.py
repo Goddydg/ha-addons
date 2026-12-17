@@ -83,7 +83,9 @@ def ha_apple_tv():
     atvs = [e for e in entries if e.get("domain") == "apple_tv" and not e.get("disabled_by")]
     if not atvs:
         raise RuntimeError("Keine Apple-TV-Integration in Home Assistant gefunden")
-    e = atvs[0]
+    # bei mehreren Apple TVs immer das in der Küche (Titel beginnt mit „Küche“)
+    kueche = [e for e in atvs if (e.get("title") or "").lower().startswith("küche")]
+    e = (kueche or atvs)[0]
     data = e.get("data", {})
     return {
         "address": data.get("address"),
