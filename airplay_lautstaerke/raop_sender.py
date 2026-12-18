@@ -388,6 +388,10 @@ class Raop:
                 if play_ns is None:
                     return
                 self.connect()
+            pause_s = time.monotonic() - self.last_audio if self.last_audio else 0
+            if pause_s > 1.0 and play_ns is not None:
+                log(f"Ton nach {pause_s:.1f} s Pause, Vorlauf {(play_ns - now_ns()) / 1e6:.0f} ms, "
+                    f"Yamaha-Puffer {(self.latency_frames + LATENCY_MIN) * 1000 // RATE} ms")
             self.last_audio = time.monotonic()
             if play_ns is not None:
                 want = self.target_ts(play_ns, versatz_ns) - len(self.pending) // FRAME_BYTES
@@ -609,6 +613,7 @@ def main():
                     raop.flush()
                     break
                 if flags & 0x2 or flags & 0x4:          # Flush / Stopp
+                    log(f"Pause/Flush vom Apple TV (Kennung {flags:#x})")
                     raop.flush()
                     continue
                 if not plen:
