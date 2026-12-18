@@ -164,6 +164,7 @@ class Raop:
         self.backlog = {}
         self.threads_running = False
         self.last_audio = 0
+        self.last_sent = 0
         self.pending = bytearray()   # Frames, die noch kein volles Paket ergeben
         self.queue = collections.deque()   # (Sendezeit ns, Paket, erstes Paket?, ts)
         self.qcond = threading.Condition(self.lock)
@@ -353,8 +354,8 @@ class Raop:
             time.sleep(1.0)
             try:
                 with self.lock:
-                    if self.connected and self.streaming:
-                        self.send_sync(False)
+                    if self.connected and self.streaming and time.monotonic() - self.last_sent < 2.0:
+                        self.send_sync(False)          # in der Pause keine veralteten Sync-Pakete
                     if self.connected and time.monotonic() - self.last_keepalive > 25:
                         self.last_keepalive = time.monotonic()
                         self._request("OPTIONS")
@@ -446,6 +447,7 @@ class Raop:
                     continue
                 try:
                     self.sent_ts = ts
+                    self.last_sent = time.monotonic()
                     self.streaming = True
                     if first:
                         self.send_sync(True)
@@ -560,11 +562,15 @@ def main():
     klang = Klang()
     threading.Thread(target=spiegel_loop, args=(raop, Klang()), daemon=True).start()
 
+    # Nach dem letzten Ton (z. B. Pause) bleibt die Verbindung zum Yamaha noch eine Weile offen.
+    # So kommt der Ton beim Weiterspielen sofort, statt erst nach dem Neuaufbau der Verbindung.
+    halten_s = float(os.environ.get("RAOP_HALTEN_S", "900"))
+
     def idle_watch():
         while True:
             time.sleep(1)
             with raop.lock:
-                if raop.connected and time.monotonic() - raop.last_audio > 4:
+                if raop.connected and time.monotonic() - raop.last_audio > halten_s:
                     raop.disconnect()
     threading.Thread(target=idle_watch, daemon=True).start()
 
