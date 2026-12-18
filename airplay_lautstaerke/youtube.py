@@ -297,6 +297,8 @@ class TonSync:
         self.start = None            # Programmzeit des ersten Abschnitts
         self.je_angelegt = False
         self.proben = []             # (Zeit ns, Position s) seit dem letzten Neuansatz
+        self.vorlaeufig = False      # Ton läuft auf Schätzung (Apple TV meldet noch stehende Position)
+        self.play_ns = None          # Zeitpunkt des letzten Play
 
     def _send(self, data):
         try:
@@ -311,6 +313,7 @@ class TonSync:
         self.naechste = None
         self.abw = []
         self.proben = []
+        self.vorlaeufig = False
         self._send(b"F")
 
     def laeuft_gleichmaessig(self):
@@ -360,7 +363,8 @@ class TonSync:
             return None
         return t, pos, (rate if rate is not None else 1.0), inner.get("playbackState")
 
-    def anlegen(self, t, pos):
+    def anlegen(self, t, pos, vorlaeufig=False):
+        self.vorlaeufig = vorlaeufig
         self.anker = t - int(pos * 1e9)
         self.abw = []
         # erster Ton so früh wie möglich, aber mit genug Vorlauf für den Yamaha
@@ -369,7 +373,7 @@ class TonSync:
         if not self.je_angelegt:
             self._send(b"A")             # ab jetzt hat der eigene Ton Vorrang
         self.je_angelegt = True
-        log(f"Ton läuft ab {pos:.2f} s")
+        log(f"Ton läuft ab {pos:.2f} s" + (" (geschätzt)" if vorlaeufig else ""))
 
     def fuettern(self):
         if self.anker is None:
@@ -441,6 +445,8 @@ class TonSync:
                     self.verwerfen(zustand or "unbekannt")
                 letzte_probe = 0.0               # sofort neue Position holen
                 self.proben = []
+                if zustand == "playing" and letzter_zustand != "loading":
+                    self.play_ns = now_ns()
                 letzter_zustand = zustand
             if proto is not None and (zustand == "playing" or (zustand == "loading" and self.anker is not None)):
                 abstand = 0.1 if self.anker is None or len(self.abw) < 3 else 0.5
@@ -456,6 +462,21 @@ class TonSync:
                             self.proben = (self.proben + [(t, pos)])[-4:]
                             if zustand == "playing" and self.laeuft_gleichmaessig():
                                 self.anlegen(t, pos)
+                            elif (zustand == "playing" and self.play_ns is not None
+                                  and now_ns() - self.play_ns > 300_000_000):
+                                # Apple TV meldet nach Play noch die stehende Position, das Bild läuft aber
+                                # schon: Ton sofort ab der Pausenstelle, später einmal genau nachziehen
+                                self.anlegen(self.play_ns + 200_000_000, self.proben[0][1], vorlaeufig=True)
+                        elif self.vorlaeufig:
+                            self.proben = (self.proben + [(t, pos)])[-4:]
+                            if self.laeuft_gleichmaessig():
+                                d = (t - int(pos * 1e9)) - self.anker
+                                if abs(d) > 40_000_000:
+                                    log(f"Ton genau ausgerichtet ({d / 1e6:+.0f} ms)")
+                                    self.verwerfen("ausrichten")
+                                    self.anlegen(t, pos)
+                                else:
+                                    self.vorlaeufig = False
                         else:
                             d = (t - int(pos * 1e9)) - self.anker
                             self.abw = (self.abw + [d])[-5:]
