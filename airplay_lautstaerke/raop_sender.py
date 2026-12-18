@@ -390,7 +390,7 @@ class Raop:
                 self.connect()
             pause_s = time.monotonic() - self.last_audio if self.last_audio else 0
             if pause_s > 1.0 and play_ns is not None:
-                log(f"Ton nach {pause_s:.1f} s Pause, Vorlauf {(play_ns - now_ns()) / 1e6:.0f} ms, "
+                dbg(f"Ton nach {pause_s:.1f} s Pause, Vorlauf {(play_ns - now_ns()) / 1e6:.0f} ms, "
                     f"Yamaha-Puffer {(self.latency_frames + LATENCY_MIN) * 1000 // RATE} ms")
             self.last_audio = time.monotonic()
             if play_ns is not None:
@@ -561,10 +561,54 @@ def spiegel_loop(raop, klang):
             raop.disconnect()
 
 
+YOUTUBE_PORT = 5612
+YOUTUBE_VERSATZ_FILE = "/data/youtube_versatz"
+youtube_aktiv = 0.0         # letztes Lebenszeichen der YouTube-Tonausgabe (monotonic)
+
+
+def youtube_loop(raop, klang):
+    """Ton für YouTube in der Küche, direkt von youtube.py (nicht über den Apple TV).
+
+    Pakete über UDP (localhost):
+      b"P" + Soll-Zeit (8 Byte, ns, CLOCK_MONOTONIC_RAW) + PCM (S16_LE Stereo 44,1 kHz)
+      b"F" = sofort verwerfen (Pause/Spulen), b"A" = Lebenszeichen (Sitzung läuft)
+    Solange Lebenszeichen kommen, wird der Ton des Apple TV ignoriert."""
+    global youtube_aktiv
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    sock.bind(("127.0.0.1", YOUTUBE_PORT))
+    versatz_cache = (0.0, 0)
+    log("YouTube-Ton bereit")
+    while True:
+        try:
+            data = sock.recv(65536)
+        except Exception:
+            time.sleep(0.1)
+            continue
+        if not data:
+            continue
+        t = time.monotonic()
+        youtube_aktiv = t
+        art = data[:1]
+        try:
+            if art == b"F":
+                raop.flush()
+            elif art == b"P" and len(data) > 9:
+                if t - versatz_cache[0] > 0.5:
+                    versatz_cache = (t, int(read_float(YOUTUBE_VERSATZ_FILE, 0.0) * 1e9))
+                play_ns = struct.unpack("=Q", data[1:9])[0]
+                pcm = klang.process(data[9:])
+                raop.audio(pcm, play_ns, versatz_cache[1])
+        except Exception as e:
+            log(f"Fehler beim Senden (YouTube, {getattr(raop, 'step', '?')}):", e)
+            raop.disconnect()
+
+
 def main():
     raop = Raop()
     klang = Klang()
     threading.Thread(target=spiegel_loop, args=(raop, Klang()), daemon=True).start()
+    threading.Thread(target=youtube_loop, args=(raop, Klang()), daemon=True).start()
 
     # Nach dem letzten Ton (z. B. Pause) bleibt die Verbindung zum Yamaha noch eine Weile offen.
     # So kommt der Ton beim Weiterspielen sofort, statt erst nach dem Neuaufbau der Verbindung.
@@ -612,8 +656,10 @@ def main():
                 if plen and payload is None:
                     raop.flush()
                     break
+                if time.monotonic() - youtube_aktiv < 2.0:
+                    continue                             # YouTube-Ton kommt direkt, Apple-TV-Ton ignorieren
                 if flags & 0x2 or flags & 0x4:          # Flush / Stopp
-                    log(f"Pause/Flush vom Apple TV (Kennung {flags:#x})")
+                    dbg(f"Pause/Flush vom Apple TV (Kennung {flags:#x})")
                     raop.flush()
                     continue
                 if not plen:

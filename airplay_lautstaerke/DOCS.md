@@ -54,3 +54,18 @@ das Wohnzimmer über den Samsung (eingebautes AirPlay). Ohne `ziel` gilt die Kü
 Kopplung mit Fernsehern, die einen Code verlangen (ab 5.6.0): Raum an `<topic>/youtube/koppeln` schicken
 (z. B. `wohnzimmer`), der Fernseher zeigt einen Code, diesen an `<topic>/youtube/code` schicken.
 Die Kopplung wird in der App gespeichert.
+
+## Eigener Ton für YouTube in der Küche (ab 5.7.0)
+
+In der Küche spielt die App den Ton eines YouTube-Videos selbst zum Yamaha, statt ihn über den
+Apple TV laufen zu lassen. Der Apple TV würde nach einer Pause den Ton erst nach 4–5 Sekunden
+wieder einplanen; so setzt er nach knapp einer Sekunde wieder ein.
+
+- Der Ton wird beim Laden zusätzlich entpackt (`/tmp/youtube/ton.raw`) und passend zur
+  Abspielposition des Apple TV (Abfrage per AirPlay) an den Sender gegeben (UDP 127.0.0.1:5612).
+- Pause/Play/Spulen meldet der Apple TV über seinen Ereigniskanal; der Ton hält sofort an.
+- Weicht das Bild um mehr als 60 ms ab, wird der Ton neu angelegt.
+- Feinausgleich per MQTT `<topic>/youtube/versatz/set` (Sekunden, positiv = Ton früher),
+  gespeichert in `/data/youtube_versatz`.
+- Während eine YouTube-Sitzung in der Küche läuft, wird der Ton des Apple TV ignoriert;
+  die Lautstärke regelt weiterhin die Apple-Fernbedienung.

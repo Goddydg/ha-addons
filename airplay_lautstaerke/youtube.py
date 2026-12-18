@@ -13,7 +13,7 @@ Der Ton läuft dabei über die Tonausgabe des Apple TV („Küche Ton“ → Yam
 Steuern (Pause, Spulen, Beenden) mit der Apple-Fernbedienung, oder per MQTT <topic>/youtube/stop.
 Zustand unter <topic>/youtube/status, Titel unter <topic>/youtube/titel.
 """
-import asyncio, json, os, shutil, signal, socket, subprocess, sys, time
+import asyncio, json, os, shutil, signal, socket, struct, subprocess, sys, time
 
 from aiohttp import web
 import pyatv
@@ -109,6 +109,7 @@ class Lauf:
     def __init__(self):
         self.stop = asyncio.Event()
         self.segmente_geholt = 0
+        self.proto = None
 
 
 AKTUELL = None
@@ -119,6 +120,8 @@ async def _warten(self):
     """Verbindung zum Apple TV offen halten, bis er die Wiedergabe beendet."""
     w = AKTUELL
     proto = self.stream_protocol
+    if w is not None:
+        w.proto = proto
     zustand = None
     beginn = time.monotonic()
     gespielt = False
@@ -217,6 +220,179 @@ def finde_ziel(ziel):
     raise RuntimeError(f"Kein Fernseher für „{ziel}“ in Home Assistant gefunden")
 
 
+
+# ---------- Eigener Ton für die Küche ----------
+TON_DATEI = f"{HLS_DIR}/ton.raw"
+TON_PORT = 5612
+TON_RATE = 44100
+TON_BYTES = 4                       # S16_LE Stereo
+VERSATZ_DATEI = "/data/youtube_versatz"
+VORLAUF = 1.3                       # so viele Sekunden Ton liegen beim Sender bereit
+START_VORLAUF = 0.85                # frühester hörbarer Einsatz nach Play (Puffer des Yamaha)
+
+
+def now_ns():
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+
+def _finde_position(obj):
+    pos = rate = None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in ("position", "currenttime", "elapsedtime", "position-seconds") and isinstance(v, (int, float)):
+                pos = float(v)
+            elif kl == "rate" and isinstance(v, (int, float)):
+                rate = float(v)
+            elif isinstance(v, (dict, list)):
+                p2, r2 = _finde_position(v)
+                pos = pos if pos is not None else p2
+                rate = rate if rate is not None else r2
+    elif isinstance(obj, list):
+        for v in obj:
+            p2, r2 = _finde_position(v)
+            pos = pos if pos is not None else p2
+            rate = rate if rate is not None else r2
+    return pos, rate
+
+
+class TonSync:
+    """Spielt den YouTube-Ton selbst zum Yamaha (über raop_sender) – passend zur Position des Apple TV.
+
+    Pause/Play meldet der Apple TV sofort (Ereigniskanal); die Position wird regelmäßig abgefragt.
+    Anker = Zeitpunkt (ns), zu dem Position 0 auf dem Bildschirm wäre."""
+
+    def __init__(self, lauf):
+        self.lauf = lauf
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.anker = None
+        self.naechste = None         # nächste zu sendende Position (Frames)
+        self.abw = []                # letzte Abweichungen vom Anker (ns)
+        self.info_gelogged = False
+
+    def _send(self, data):
+        try:
+            self.sock.sendto(data, ("127.0.0.1", TON_PORT))
+        except OSError:
+            pass
+
+    def verwerfen(self, grund):
+        if self.anker is not None:
+            log(f"Ton angehalten ({grund})")
+        self.anker = None
+        self.naechste = None
+        self.abw = []
+        self._send(b"F")
+
+    def versatz_ns(self):
+        try:
+            with open(VERSATZ_DATEI) as f:
+                return int(float(f.read().strip().replace(",", ".")) * 1e9)
+        except Exception:
+            return 0
+
+    async def probe(self, proto):
+        """Position vom Apple TV: (Zeitpunkt ns, Position s, Rate, Zustand) oder None."""
+        try:
+            t0 = now_ns()
+            info = await asyncio.wait_for(proto.playbackInfo(), 1.5)
+            t = (t0 + now_ns()) // 2
+        except Exception:
+            return None
+        if not self.info_gelogged:
+            log("Abspiel-Info vom Apple TV:", str(info)[:600])
+            self.info_gelogged = True
+        inner = info.get("info", info) if isinstance(info, dict) else {}
+        pos, rate = _finde_position(info)
+        if pos is None:
+            return None
+        return t, pos, (rate if rate is not None else 1.0), inner.get("playbackState")
+
+    def anlegen(self, t, pos):
+        self.anker = t - int(pos * 1e9)
+        self.abw = []
+        # erster Ton so früh wie möglich, aber mit genug Vorlauf für den Yamaha
+        start = (now_ns() + int(START_VORLAUF * 1e9) - self.anker) / 1e9
+        self.naechste = max(0, int(start * TON_RATE))
+        log(f"Ton läuft ab {pos:.2f} s")
+
+    def fuettern(self):
+        if self.anker is None:
+            return
+        try:
+            groesse = os.path.getsize(TON_DATEI)
+        except OSError:
+            return
+        versatz = 0     # wird im Sender angewendet
+        bis = int(((now_ns() + int(VORLAUF * 1e9)) - self.anker) / 1e9 * TON_RATE)
+        with open(TON_DATEI, "rb") as f:
+            while self.naechste < bis:
+                n = min(1024, bis - self.naechste)
+                f.seek(self.naechste * TON_BYTES)
+                pcm = f.read(n * TON_BYTES)
+                if len(pcm) < TON_BYTES:
+                    return                       # noch nicht geladen
+                n = len(pcm) // TON_BYTES
+                play = self.anker + self.naechste * 1_000_000_000 // TON_RATE + versatz
+                self._send(b"P" + struct.pack("=Q", play) + pcm[:n * TON_BYTES])
+                self.naechste += n
+
+    async def laufen(self):
+        w = self.lauf
+        letzter_zustand = None
+        letzte_probe = 0.0
+        letztes_lebenszeichen = 0.0
+        while not w.stop.is_set():
+            jetzt = time.monotonic()
+            if jetzt - letztes_lebenszeichen > 0.5:
+                self._send(b"A")
+                letztes_lebenszeichen = jetzt
+            proto = w.proto
+            zustand = None
+            if proto is not None:
+                try:
+                    zustand = proto.playbackState()
+                except Exception:
+                    zustand = None
+            if zustand != letzter_zustand:
+                # "loading" kommt auch beim normalen Nachladen – dann läuft der Ton weiter
+                if zustand not in ("playing", "loading"):
+                    self.verwerfen(zustand or "unbekannt")
+                letzte_probe = 0.0               # sofort neue Position holen
+                letzter_zustand = zustand
+            if proto is not None and (zustand == "playing" or (zustand == "loading" and self.anker is not None)):
+                abstand = 0.1 if self.anker is None or len(self.abw) < 3 else 0.5
+                if jetzt - letzte_probe > abstand:
+                    letzte_probe = jetzt
+                    p = await self.probe(proto)
+                    if p is not None:
+                        t, pos, rate, st = p
+                        if abs(rate - 1.0) > 0.01:
+                            if rate != 0.0 or zustand == "playing":
+                                self.verwerfen(f"Rate {rate}")
+                        elif self.anker is None:
+                            if zustand == "playing":
+                                self.anlegen(t, pos)
+                        else:
+                            d = (t - int(pos * 1e9)) - self.anker
+                            self.abw = (self.abw + [d])[-5:]
+                            if abs(d) > 1_000_000_000:           # gespult
+                                self.verwerfen("gespult")
+                                self.anlegen(t, pos)
+                            elif len(self.abw) >= 3:
+                                mitte = sorted(self.abw[-3:])[1]
+                                if abs(mitte) > 60_000_000:      # Bild ist davongelaufen/zurückgefallen
+                                    log(f"Ton nachgezogen ({mitte / 1e6:+.0f} ms)")
+                                    self.verwerfen("nachziehen")
+                                    self.anlegen(t, pos)
+                self.fuettern()
+            try:
+                await asyncio.wait_for(w.stop.wait(), 0.02)
+            except asyncio.TimeoutError:
+                pass
+        self._send(b"F")
+
+
 class Player:
     def __init__(self, loop):
         self.loop = loop
@@ -225,6 +401,7 @@ class Player:
         self.lauf = None
         self.atv = None
         self.lader = []
+        self.ton = None
 
     async def suche(self, ziel):
         """Ziel aus Home Assistant holen, ggf. wecken und im Netz finden."""
@@ -308,7 +485,7 @@ class Player:
             return
         self.task = self.loop.create_task(self._ablauf(url, ziel))
 
-    async def _laden(self, url, versuch):
+    async def _laden(self, url, versuch, eigener_ton=False):
         """Adressen holen und Videostrom bauen. True = bereit, False = nochmal versuchen, None = aufgeben."""
         try:
             titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url, versuch)
@@ -343,6 +520,10 @@ class Player:
         cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
                 "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
                 "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
+        if eigener_ton:
+            # Ton zusätzlich entpackt ablegen – den spielt die App selbst zum Yamaha
+            cmd += ["-map", f"{1 if len(quellen) > 1 else 0}:a:0", "-vn", "-c:a", "pcm_s16le",
+                    "-ac", "2", "-ar", str(TON_RATE), "-f", "s16le", TON_DATEI]
         self.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, pass_fds=lesen)
         for r in lesen:
             os.close(r)
@@ -362,7 +543,7 @@ class Player:
             status("lädt")
             pub(f"{TOPIC}/youtube/titel", "–")
             for versuch in range(4):
-                ok = await self._laden(url, versuch)
+                ok = await self._laden(url, versuch, _norm(ziel) == "kueche")
                 if ok:
                     break
                 if ok is None:
@@ -403,6 +584,8 @@ class Player:
             s.close()
             self.lauf = Lauf()
             AKTUELL = self.lauf
+            if _norm(ziel) == "kueche":
+                self.ton = self.loop.create_task(TonSync(self.lauf).laufen())
             status("läuft" if _norm(ziel) == "kueche" else f"läuft ({info['name']})")
             log(f"Video an {info['name']} ({host}): http://{ip}:{HTTP_PORT}/live.m3u8")
             await self.atv.stream.play_url(f"http://{ip}:{HTTP_PORT}/live.m3u8")
@@ -421,6 +604,12 @@ class Player:
         global AKTUELL
         if self.lauf is not None:
             self.lauf.stop.set()
+        if self.ton is not None:
+            try:
+                await asyncio.wait_for(self.ton, 2)
+            except Exception:
+                self.ton.cancel()
+            self.ton = None
         if self.atv is not None:
             try:
                 self.atv.close()
@@ -501,6 +690,7 @@ async def mqtt_befehle(player):
         proc = await asyncio.create_subprocess_exec(
             "mosquitto_sub", *mqtt_args(), "-v", "-t", f"{TOPIC}/youtube/play", "-t", f"{TOPIC}/youtube/stop",
             "-t", f"{TOPIC}/youtube/koppeln", "-t", f"{TOPIC}/youtube/code",
+            "-t", f"{TOPIC}/youtube/versatz/set",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         async for raw in proc.stdout:
             line = raw.decode(errors="replace").strip()
@@ -512,6 +702,16 @@ async def mqtt_befehle(player):
             if topic.endswith("/koppeln"):
                 log("Kopplung für", msg or "wohnzimmer")
                 await player.koppeln(msg or "wohnzimmer")
+                continue
+            if topic.endswith("/versatz/set"):
+                try:
+                    wert = float(msg.replace(",", "."))
+                    with open(VERSATZ_DATEI, "w") as f:
+                        f.write(f"{wert:.3f}\n")
+                    log(f"Ton-Versatz YouTube Küche: {wert:+.3f} s")
+                    pub(f"{TOPIC}/youtube/versatz", f"{wert:.3f}")
+                except ValueError:
+                    pass
                 continue
             if topic.endswith("/code"):
                 await player.code(msg.strip())
