@@ -340,6 +340,10 @@ class Raop:
                 data, addr = sock.recvfrom(256)
                 if len(data) >= 8 and (data[1] & 0x7f) == 0x55:      # Paket-Wiederholung angefordert
                     first_seq, count = struct.unpack(">HH", data[4:8])
+                    self.wiederholt = getattr(self, "wiederholt", 0) + count
+                    if time.monotonic() - getattr(self, "wdh_gemeldet", 0) > 10:
+                        self.wdh_gemeldet = time.monotonic()
+                        log(f"Yamaha fordert Pakete nach (bisher {self.wiederholt})")
                     with self.lock:
                         for i in range(count):
                             pkt = self.backlog.get((first_seq + i) & 0xffff)
@@ -449,6 +453,10 @@ class Raop:
                 self.queue.popleft()
                 if not self.connected:
                     continue
+                spaet = -wait
+                if spaet > 0.1 and time.monotonic() - getattr(self, "spaet_gemeldet", 0) > 10:
+                    self.spaet_gemeldet = time.monotonic()
+                    log(f"Paket {spaet * 1000:.0f} ms zu spät gesendet")
                 try:
                     self.sent_ts = ts
                     self.last_sent = time.monotonic()

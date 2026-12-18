@@ -22,6 +22,7 @@ from pyatv.protocols.airplay import player as ap_player
 
 HLS_DIR = "/tmp/youtube"
 INFO_JSON = "/tmp/youtube_info.json"
+CACHE_DIR = "/data/yt-dlp-cache"
 HTTP_PORT = int(os.environ.get("YOUTUBE_HTTP_PORT", "8098"))
 MAX_HOEHE = int(os.environ.get("YOUTUBE_MAX_HOEHE", "1080"))
 ATV_IP = os.environ.get("SPIEGEL_APPLE_TV_IP", "").strip()
@@ -85,9 +86,11 @@ def hole_adressen(url, versuch=0):
            f"/b[vcodec^=avc1][acodec^=mp4a][height<={MAX_HOEHE}]"
            f"/bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b")
     opts = {"format": fmt, "quiet": not DEBUG, "no_warnings": not DEBUG, "noplaylist": True,
-            "js_runtimes": {"node": {}}, "skip_download": True}
+            "js_runtimes": {"node": {}}, "skip_download": True, "cachedir": CACHE_DIR}
     # bei wiederholtem Versuch andere YouTube-Zugänge nehmen (403 kommt je nach Zugang mal vor)
-    clients = [None, ["tv", "web_safari"], ["web_safari", "mweb"], ["ios", "tv_simply"]]
+    # nach einem 403 zuerst mit frischen Adressen über denselben Zugang (klappt meist, bleibt in Full HD),
+    # erst danach andere Zugänge – der letzte liefert oft nur noch 360p
+    clients = [None, None, ["web_safari", "mweb"], ["ios", "tv_simply"]]
     if versuch and clients[versuch % len(clients)]:
         opts["extractor_args"] = {"youtube": {"player_client": clients[versuch % len(clients)]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -227,7 +230,7 @@ TON_PORT = 5612
 TON_RATE = 44100
 TON_BYTES = 4                       # S16_LE Stereo
 VERSATZ_DATEI = "/data/youtube_versatz"
-VORLAUF = 1.3                       # so viele Sekunden Ton liegen beim Sender bereit
+VORLAUF = 2.5                       # so viele Sekunden Ton liegen beim Sender bereit
 START_VORLAUF = 0.85                # frühester hörbarer Einsatz nach Play (Puffer des Yamaha)
 
 
@@ -331,9 +334,12 @@ class TonSync:
         try:
             t0 = now_ns()
             info = await asyncio.wait_for(proto.playbackInfo(), 1.5)
-            t = (t0 + now_ns()) // 2
+            t1 = now_ns()
+            t = (t0 + t1) // 2
         except Exception:
             return None
+        if t1 - t0 > 150_000_000:
+            return None                  # zu langsame Antwort – Zeitpunkt zu ungenau
         if not self.info_gelogged:
             log("Abspiel-Info vom Apple TV:", str(info)[:1500])
             self.info_gelogged = True
@@ -380,13 +386,37 @@ class TonSync:
                 f.seek(self.naechste * TON_BYTES)
                 pcm = f.read(n * TON_BYTES)
                 if len(pcm) < TON_BYTES:
+                    rest = (self.anker + self.naechste * 1_000_000_000 // TON_RATE - now_ns()) / 1e9
+                    if rest < 1.0 and time.monotonic() - getattr(self, "leer_gemeldet", 0) > 10:
+                        self.leer_gemeldet = time.monotonic()
+                        log(f"Ton noch nicht geladen – Vorrat nur {rest:.2f} s")
                     return                       # noch nicht geladen
                 n = len(pcm) // TON_BYTES
                 play = self.anker + self.naechste * 1_000_000_000 // TON_RATE + versatz
                 self._send(b"P" + struct.pack("=Q", play) + pcm[:n * TON_BYTES])
                 self.naechste += n
 
+    async def futter_schleife(self):
+        """Hält den Sender unabhängig von der Positionsabfrage (die bis zu 1,5 s dauern kann) gefüllt."""
+        w = self.lauf
+        while not w.stop.is_set():
+            try:
+                self.fuettern()
+            except Exception as e:
+                log("Ton füttern:", repr(e)[:150])
+            try:
+                await asyncio.wait_for(w.stop.wait(), 0.02)
+            except asyncio.TimeoutError:
+                pass
+
     async def laufen(self):
+        futter = asyncio.get_running_loop().create_task(self.futter_schleife())
+        try:
+            await self._laufen()
+        finally:
+            futter.cancel()
+
+    async def _laufen(self):
         w = self.lauf
         letzter_zustand = None
         letzte_probe = 0.0
@@ -436,7 +466,6 @@ class TonSync:
                                 if abs(mitte) > 60_000_000:      # Bild ist davongelaufen/zurückgefallen
                                     log(f"Ton nachgezogen ({mitte / 1e6:+.0f} ms)")
                                     self.verwerfen("nachziehen")
-                self.fuettern()
             try:
                 await asyncio.wait_for(w.stop.wait(), 0.02)
             except asyncio.TimeoutError:
@@ -539,7 +568,9 @@ class Player:
     async def _laden(self, url, versuch, eigener_ton=False):
         """Adressen holen und Videostrom bauen. True = bereit, False = nochmal versuchen, None = aufgeben."""
         try:
+            t0 = time.monotonic()
             titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url, versuch)
+            log(f"Adressen geholt in {time.monotonic() - t0:.1f} s")
         except Exception as e:
             msg = str(e).replace("\n", " ")[:180]
             log("yt-dlp:", msg)
@@ -560,7 +591,7 @@ class Player:
             r, w = os.pipe()
             self.lader.append(subprocess.Popen(
                 ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
-                 "--quiet", "--no-warnings", "--js-runtimes", "node",
+                 "--quiet", "--no-warnings", "--js-runtimes", "node", "--cache-dir", CACHE_DIR,
                  "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
                 stdin=subprocess.DEVNULL, stdout=w))
             os.close(w)
@@ -568,7 +599,7 @@ class Player:
             cmd += ["-i", f"pipe:{r}"]
         if len(quellen) > 1:
             cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-        cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+        cmd += ["-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
                 "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file+program_date_time",
                 "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
         if eigener_ton:
@@ -593,6 +624,8 @@ class Player:
         try:
             status("lädt")
             pub(f"{TOPIC}/youtube/titel", "–")
+            beginn = time.monotonic()
+            suche = self.loop.create_task(self.suche(ziel))     # Fernseher schon mal suchen
             for versuch in range(4):
                 ok = await self._laden(url, versuch, _norm(ziel) == "kueche")
                 if ok:
@@ -605,9 +638,14 @@ class Player:
                 await self._aufraeumen()
                 status("Fehler: Video ließ sich nicht laden")
                 return
-            log(f"{self.segmente()} Abschnitte bereit")
+            log(f"{self.segmente()} Abschnitte bereit nach {time.monotonic() - beginn:.1f} s")
 
-            info, conf = await self.suche(ziel)
+            try:
+                info, conf = await suche
+            except Exception:
+                info, conf = None, None
+            if conf is None:
+                info, conf = await self.suche(ziel)
             if conf is None:
                 return
             host = str(conf.address)
