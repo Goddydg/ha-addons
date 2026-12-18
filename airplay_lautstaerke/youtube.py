@@ -90,7 +90,7 @@ def hole_adressen(url, versuch=0):
     # bei wiederholtem Versuch andere YouTube-Zugänge nehmen (403 kommt je nach Zugang mal vor)
     # nach einem 403 zuerst mit frischen Adressen über denselben Zugang (klappt meist, bleibt in Full HD),
     # erst danach andere Zugänge – der letzte liefert oft nur noch 360p
-    clients = [None, None, ["web_safari", "mweb"], ["ios", "tv_simply"]]
+    clients = [None, None, None, None, ["web_safari", "mweb"], ["ios", "tv_simply"]]
     if versuch and clients[versuch % len(clients)]:
         opts["extractor_args"] = {"youtube": {"player_client": clients[versuch % len(clients)]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -601,7 +601,7 @@ class Player:
         except Exception as e:
             msg = str(e).replace("\n", " ")[:180]
             log("yt-dlp:", msg)
-            if versuch < 3:
+            if versuch < 5:
                 return False
             status(f"Fehler: Video nicht abrufbar ({msg})")
             return None
@@ -653,7 +653,7 @@ class Player:
             pub(f"{TOPIC}/youtube/titel", "–")
             beginn = time.monotonic()
             suche = self.loop.create_task(self.suche(ziel))     # Fernseher schon mal suchen
-            for versuch in range(4):
+            for versuch in range(6):
                 ok = await self._laden(url, versuch, _norm(ziel) == "kueche")
                 if ok:
                     break
