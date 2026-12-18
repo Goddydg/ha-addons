@@ -69,3 +69,9 @@ wieder einplanen; so setzt er nach knapp einer Sekunde wieder ein.
   gespeichert in `/data/youtube_versatz`.
 - Während eine YouTube-Sitzung in der Küche läuft, wird der Ton des Apple TV ignoriert;
   die Lautstärke regelt weiterhin die Apple-Fernbedienung.
+
+## „Küche Ton“ neu anmelden (ab 5.7.8)
+
+Verbindet sich der Apple TV nicht mehr mit „Küche Ton“ (Ton kommt aus dem Fernseher, im Protokoll
+kein Verbindungsversuch), Option `airplay_kennung` um 1 erhöhen und die App neu starten. „Küche Ton“
+bekommt dann eine neue Geräte-Kennung, und der Apple TV meldet ihn als neues Gerät an.

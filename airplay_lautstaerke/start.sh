@@ -15,6 +15,8 @@ YAMAHA_IP="$(json_str yamaha_ip "$OPTS")"
 RAOP_MS="$(json_raw weiterleitung_latenz_ms "$OPTS")"; [ -n "$RAOP_MS" ] || RAOP_MS=1000
 OPT_ADVANCE="$(json_raw ton_vorziehen_sekunden "$OPTS")"; [ -n "$OPT_ADVANCE" ] || OPT_ADVANCE=1.0
 VERBOSE="$(json_raw protokoll_ausfuehrlich "$OPTS")"
+# Neue Geräte-Kennung für „Küche Ton“ (zählt hoch): der Apple TV meldet ihn dann als neues Gerät an
+KENNUNG="$(json_raw airplay_kennung "$OPTS")";     [ -n "$KENNUNG" ] || KENNUNG=0
 SPIEGEL="$(json_raw spiegel "$OPTS")";              [ -n "$SPIEGEL" ] || SPIEGEL=true
 SPIEGEL_NAME="$(json_str spiegel_name "$OPTS")";    [ -n "$SPIEGEL_NAME" ] || SPIEGEL_NAME="Küche Fernsehen"
 SPIEGEL_GROESSE="$(json_str spiegel_aufloesung "$OPTS")"; [ -n "$SPIEGEL_GROESSE" ] || SPIEGEL_GROESSE="1280x720"
@@ -84,6 +86,7 @@ general = {
   name = "${NAME}";
 ${BACKEND_BLOCK}
   ignore_volume_control = "yes";
+  airplay_device_id_offset = ${KENNUNG};
   audio_backend_buffer_desired_length_in_seconds = 1.2;
   audio_decoded_buffer_desired_length_in_seconds = 4.0;
   six_channel_mode = "off";
