@@ -806,7 +806,7 @@ async def mqtt_befehle(player):
         proc = await asyncio.create_subprocess_exec(
             "mosquitto_sub", *mqtt_args(), "-v", "-t", f"{TOPIC}/youtube/play", "-t", f"{TOPIC}/youtube/stop",
             "-t", f"{TOPIC}/youtube/koppeln", "-t", f"{TOPIC}/youtube/code",
-            "-t", f"{TOPIC}/youtube/versatz/set",
+            "-t", f"{TOPIC}/youtube/versatz/set", "-t", f"{TOPIC}/sender/trennen",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         async for raw in proc.stdout:
             line = raw.decode(errors="replace").strip()
@@ -818,6 +818,12 @@ async def mqtt_befehle(player):
             if topic.endswith("/koppeln"):
                 log("Kopplung für", msg or "wohnzimmer")
                 await player.koppeln(msg or "wohnzimmer")
+                continue
+            if topic.endswith("/sender/trennen"):
+                try:
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"T", ("127.0.0.1", TON_PORT))
+                except OSError:
+                    pass
                 continue
             if topic.endswith("/versatz/set"):
                 try:

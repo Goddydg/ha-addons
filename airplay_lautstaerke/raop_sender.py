@@ -599,7 +599,13 @@ def youtube_loop(raop, klang):
         youtube_aktiv = t
         art = data[:1]
         try:
-            if art == b"F":
+            if art == b"T":                         # Yamaha-Zone wurde ausgeschaltet: Verbindung ist ungültig
+                youtube_aktiv = 0.0
+                with raop.lock:
+                    if raop.connected:
+                        log("Zone aus – Verbindung zum Yamaha getrennt")
+                        raop.disconnect()
+            elif art == b"F":
                 raop.flush()
             elif art == b"P" and len(data) > 9:
                 if t - versatz_cache[0] > 0.5:
