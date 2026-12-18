@@ -348,6 +348,12 @@ class TonSync:
             self.info_gelogged = True
         inner = info.get("info", info) if isinstance(info, dict) else {}
         pos, rate = _finde_position(info)
+        roh = inner.get("position")
+        if not getattr(self, "pos_gelogged", False) and isinstance(roh, dict) and roh.get("value"):
+            self.pos_gelogged = True
+            log(f"Position vom Apple TV: {roh}")
+            if roh.get("timescale") == 1:
+                log("Achtung: Apple TV meldet die Position nur in ganzen Sekunden")
         # genauer: Programmzeit des gerade gezeigten Bildes gegen die Programmzeit des ersten Abschnitts
         datum = inner.get("estimatedDate")
         if self.start is None:
@@ -621,7 +627,7 @@ class Player:
         if len(quellen) > 1:
             cmd += ["-map", "0:v:0", "-map", "1:a:0"]
         cmd += ["-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
-                "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file+program_date_time",
+                "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
                 "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
         if eigener_ton:
             # Ton zusätzlich entpackt ablegen – den spielt die App selbst zum Yamaha
