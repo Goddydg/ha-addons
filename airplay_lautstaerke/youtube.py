@@ -293,6 +293,7 @@ class TonSync:
         self.info_gelogged = False
         self.start = None            # Programmzeit des ersten Abschnitts
         self.je_angelegt = False
+        self.proben = []             # (Zeit ns, Position s) seit dem letzten Neuansatz
 
     def _send(self, data):
         try:
@@ -306,7 +307,17 @@ class TonSync:
         self.anker = None
         self.naechste = None
         self.abw = []
+        self.proben = []
         self._send(b"F")
+
+    def laeuft_gleichmaessig(self):
+        """True, wenn die letzten zwei Positionen im normalen Tempo vorangehen.
+        (Nach Play meldet der Apple TV noch kurz die stehende Position.)"""
+        if len(self.proben) < 2:
+            return False
+        (t1, p1), (t2, p2) = self.proben[-2:]
+        dt = (t2 - t1) / 1e9
+        return dt >= 0.08 and p2 > p1 and abs((p2 - p1) - dt) < 0.03
 
     def versatz_ns(self):
         try:
@@ -399,6 +410,7 @@ class TonSync:
                 if zustand not in ("playing", "loading"):
                     self.verwerfen(zustand or "unbekannt")
                 letzte_probe = 0.0               # sofort neue Position holen
+                self.proben = []
                 letzter_zustand = zustand
             if proto is not None and (zustand == "playing" or (zustand == "loading" and self.anker is not None)):
                 abstand = 0.1 if self.anker is None or len(self.abw) < 3 else 0.5
@@ -411,20 +423,19 @@ class TonSync:
                             if rate != 0.0 or zustand == "playing":
                                 self.verwerfen(f"Rate {rate}")
                         elif self.anker is None:
-                            if zustand == "playing":
+                            self.proben = (self.proben + [(t, pos)])[-4:]
+                            if zustand == "playing" and self.laeuft_gleichmaessig():
                                 self.anlegen(t, pos)
                         else:
                             d = (t - int(pos * 1e9)) - self.anker
                             self.abw = (self.abw + [d])[-5:]
                             if abs(d) > 1_000_000_000:           # gespult
                                 self.verwerfen("gespult")
-                                self.anlegen(t, pos)
                             elif len(self.abw) >= 3:
                                 mitte = sorted(self.abw[-3:])[1]
                                 if abs(mitte) > 60_000_000:      # Bild ist davongelaufen/zurückgefallen
                                     log(f"Ton nachgezogen ({mitte / 1e6:+.0f} ms)")
                                     self.verwerfen("nachziehen")
-                                    self.anlegen(t, pos)
                 self.fuettern()
             try:
                 await asyncio.wait_for(w.stop.wait(), 0.02)
