@@ -235,6 +235,22 @@ def now_ns():
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
 
 
+def _startdatum():
+    """Programmzeit des ersten Abschnitts (EXT-X-PROGRAM-DATE-TIME) als UTC-Zeitstempel."""
+    import datetime as _dt
+    try:
+        with open(f"{HLS_DIR}/live.m3u8") as f:
+            for line in f:
+                if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                    d = _dt.datetime.fromisoformat(line.split(":", 1)[1].strip().replace("Z", "+00:00"))
+                    if d.tzinfo is None:
+                        d = d.replace(tzinfo=_dt.timezone.utc)
+                    return d.timestamp()
+    except Exception:
+        pass
+    return None
+
+
 def _finde_position(obj):
     pos = rate = None
     if isinstance(obj, dict):
@@ -242,6 +258,12 @@ def _finde_position(obj):
             kl = str(k).lower()
             if kl in ("position", "currenttime", "elapsedtime", "position-seconds") and isinstance(v, (int, float)):
                 pos = float(v)
+            elif kl in ("position", "currenttime") and isinstance(v, dict) and {"value", "timescale"} <= set(v):
+                try:
+                    if float(v["timescale"]) > 0:
+                        pos = float(v["value"]) / float(v["timescale"])
+                except Exception:
+                    pass
             elif kl == "rate" and isinstance(v, (int, float)):
                 rate = float(v)
             elif isinstance(v, (dict, list)):
@@ -269,6 +291,8 @@ class TonSync:
         self.naechste = None         # nächste zu sendende Position (Frames)
         self.abw = []                # letzte Abweichungen vom Anker (ns)
         self.info_gelogged = False
+        self.start = None            # Programmzeit des ersten Abschnitts
+        self.je_angelegt = False
 
     def _send(self, data):
         try:
@@ -300,10 +324,21 @@ class TonSync:
         except Exception:
             return None
         if not self.info_gelogged:
-            log("Abspiel-Info vom Apple TV:", str(info)[:600])
+            log("Abspiel-Info vom Apple TV:", str(info)[:1500])
             self.info_gelogged = True
         inner = info.get("info", info) if isinstance(info, dict) else {}
         pos, rate = _finde_position(info)
+        # genauer: Programmzeit des gerade gezeigten Bildes gegen die Programmzeit des ersten Abschnitts
+        datum = inner.get("estimatedDate")
+        if self.start is None:
+            self.start = _startdatum()
+        if datum is not None and self.start is not None and hasattr(datum, "timestamp"):
+            import datetime as _dt
+            if datum.tzinfo is None:
+                datum = datum.replace(tzinfo=_dt.timezone.utc)
+            p2 = datum.timestamp() - self.start
+            if p2 >= -1.0:
+                pos = max(p2, 0.0)
         if pos is None:
             return None
         return t, pos, (rate if rate is not None else 1.0), inner.get("playbackState")
@@ -314,6 +349,9 @@ class TonSync:
         # erster Ton so früh wie möglich, aber mit genug Vorlauf für den Yamaha
         start = (now_ns() + int(START_VORLAUF * 1e9) - self.anker) / 1e9
         self.naechste = max(0, int(start * TON_RATE))
+        if not self.je_angelegt:
+            self._send(b"A")             # ab jetzt hat der eigene Ton Vorrang
+        self.je_angelegt = True
         log(f"Ton läuft ab {pos:.2f} s")
 
     def fuettern(self):
@@ -344,7 +382,9 @@ class TonSync:
         letztes_lebenszeichen = 0.0
         while not w.stop.is_set():
             jetzt = time.monotonic()
-            if jetzt - letztes_lebenszeichen > 0.5:
+            # erst wenn die eigene Tonausgabe einmal geklappt hat, den Ton des Apple TV abschalten
+            # (sonst bleibt wenigstens der bisherige Weg über den Apple TV hörbar)
+            if self.je_angelegt and jetzt - letztes_lebenszeichen > 0.5:
                 self._send(b"A")
                 letztes_lebenszeichen = jetzt
             proto = w.proto
@@ -518,7 +558,7 @@ class Player:
         if len(quellen) > 1:
             cmd += ["-map", "0:v:0", "-map", "1:a:0"]
         cmd += ["-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
-                "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
+                "-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file+program_date_time",
                 "-hls_segment_filename", f"{HLS_DIR}/s%05d.ts", f"{HLS_DIR}/live.m3u8"]
         if eigener_ton:
             # Ton zusätzlich entpackt ablegen – den spielt die App selbst zum Yamaha
