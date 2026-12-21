@@ -40,6 +40,7 @@ fi
 [ -f /data/klang_bass ]   || echo "0.0" > /data/klang_bass
 [ -f /data/klang_hoehen ] || echo "0.0" > /data/klang_hoehen
 [ -f /data/klang_balance ] || echo "0.0" > /data/klang_balance
+[ -f /data/klang_tauschen ] || echo "0" > /data/klang_tauschen
 
 # MQTT-Zugangsdaten vom Supervisor holen (Mosquitto-App)
 SVC=/tmp/mqtt.json

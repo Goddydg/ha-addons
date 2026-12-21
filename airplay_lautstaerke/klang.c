@@ -6,6 +6,8 @@
  * s:   Filterzustand, 2 Kanäle x 2 Filter x 2 Werte (bleibt zwischen den Aufrufen erhalten)
  * pre: Vorabsenkung, damit eine Anhebung nicht übersteuert
  * gl, gr: Balance – Faktor für links/rechts (1.0 = unverändert, nie über 1.0)
+ * tauschen: 1 = linken und rechten Kanal am Ausgang tauschen (Boxen vertauscht angeschlossen);
+ *           gl/gr gelten dann für die Box, auf der der Kanal tatsächlich ankommt
  */
 #include <stdint.h>
 #include <math.h>
@@ -21,7 +23,7 @@ static double soft(double x)
 }
 
 void klang_process(int16_t *buf, int frames, const double *c, double *s, double pre,
-                   double gl, double gr)
+                   double gl, double gr, int tauschen)
 {
     for (int i = 0; i < frames; i++) {
         for (int ch = 0; ch < 2; ch++) {
@@ -38,6 +40,11 @@ void klang_process(int16_t *buf, int frames, const double *c, double *s, double 
             if (x > 32767.0) x = 32767.0;
             if (x < -32768.0) x = -32768.0;
             buf[2 * i + ch] = (int16_t)(x >= 0 ? x + 0.5 : x - 0.5);
+        }
+        if (tauschen) {
+            int16_t t = buf[2 * i];
+            buf[2 * i] = buf[2 * i + 1];
+            buf[2 * i + 1] = t;
         }
     }
 }

@@ -79,10 +79,14 @@ bekommt dann eine neue Geräte-Kennung, und der Apple TV meldet ihn als neues Ge
 ## Balance links/rechts (ab 5.8.0)
 
 Neben Bass und Höhen regelt die App auch die Balance des Küchen-Tons (Fernsehen, YouTube,
-Handy-Spiegeln). MQTT `<topic>/balance/set`, Werte von -10 (ganz links) über 0 (Mitte) bis
-+10 (ganz rechts), gespeichert in `/data/klang_balance`, Rückmeldung unter `<topic>/balance`.
-Die Seite, zu der geschoben wird, bleibt unverändert; die andere wird gleichmäßig leiser
-(bei ±10 ganz stumm). Wirkt sofort, ohne Neustart.
+Handy-Spiegeln). MQTT `<topic>/balance/set`, Wert in dB von -10 (rechts 10 dB leiser) über 0 (Mitte)
+bis +10 (links 10 dB leiser), gespeichert in `/data/klang_balance`, Rückmeldung unter `<topic>/balance`.
+Die Seite, zu der geschoben wird, bleibt unverändert; die andere wird um so viele dB leiser
+(ab 5.11.0 in dB, vorher in 10-%-Stufen). Wirkt sofort, ohne Neustart.
+
+Kanäle tauschen (ab 5.11.0): `<topic>/tauschen/set` = 1 tauscht links und rechts (Boxen vertauscht
+angeschlossen), 0 = normal; gespeichert in `/data/klang_tauschen`. Die Balance gilt dann für die Box,
+auf der der Kanal tatsächlich ankommt.
 
 ## Nur „Küche Ton“ als Tonausgabe (ab 5.9.0)
 
