@@ -75,3 +75,11 @@ wieder einplanen; so setzt er nach knapp einer Sekunde wieder ein.
 Verbindet sich der Apple TV nicht mehr mit „Küche Ton“ (Ton kommt aus dem Fernseher, im Protokoll
 kein Verbindungsversuch), Option `airplay_kennung` um 1 erhöhen und die App neu starten. „Küche Ton“
 bekommt dann eine neue Geräte-Kennung, und der Apple TV meldet ihn als neues Gerät an.
+
+## Balance links/rechts (ab 5.8.0)
+
+Neben Bass und Höhen regelt die App auch die Balance des Küchen-Tons (Fernsehen, YouTube,
+Handy-Spiegeln). MQTT `<topic>/balance/set`, Werte von -10 (ganz links) über 0 (Mitte) bis
++10 (ganz rechts), gespeichert in `/data/klang_balance`, Rückmeldung unter `<topic>/balance`.
+Die Seite, zu der geschoben wird, bleibt unverändert; die andere wird gleichmäßig leiser
+(bei ±10 ganz stumm). Wirkt sofort, ohne Neustart.

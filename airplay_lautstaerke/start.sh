@@ -36,9 +36,10 @@ else
   echo "$OPT_ADVANCE" > /data/versatz_option
 fi
 
-# Klangregelung (Bass/Höhen in dB), bleibt über Neustarts erhalten
+# Klangregelung (Bass/Höhen in dB, Balance -10..+10), bleibt über Neustarts erhalten
 [ -f /data/klang_bass ]   || echo "0.0" > /data/klang_bass
 [ -f /data/klang_hoehen ] || echo "0.0" > /data/klang_hoehen
+[ -f /data/klang_balance ] || echo "0.0" > /data/klang_balance
 
 # MQTT-Zugangsdaten vom Supervisor holen (Mosquitto-App)
 SVC=/tmp/mqtt.json

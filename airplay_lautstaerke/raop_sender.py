@@ -58,7 +58,7 @@ def read_versatz_ns():
 
 
 class Klang:
-    """Bass- und Höhenregelung (Kuhschwanz-Filter wie bei einer Klangregelung am Verstärker).
+    """Bass- und Höhenregelung (Kuhschwanz-Filter wie bei einer Klangregelung am Verstärker) plus Balance.
 
     Werte in dB (-10 bis +10) aus /data/klang_bass und /data/klang_hoehen (per MQTT gesetzt), werden laufend
     übernommen. Bei 0/0 wird der Ton unverändert durchgereicht. Bei Anhebung wird vorab um die halbe
@@ -67,6 +67,7 @@ class Klang:
     BASS_HZ = 250.0       # wirkt auch auf kleinen Lautsprechern hörbar
     HOEHEN_HZ = 3500.0    # Sprachverständlichkeit / Brillanz
     FILES = ("/data/klang_bass", "/data/klang_hoehen")
+    BALANCE_FILE = "/data/klang_balance"   # -10 (ganz links) .. 0 (Mitte) .. +10 (ganz rechts)
 
     def __init__(self):
         self.lib = None
@@ -74,10 +75,13 @@ class Klang:
             self.lib = ctypes.CDLL("/usr/local/lib/libklang.so")
             self.lib.klang_process.restype = None
             self.lib.klang_process.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
-                                               ctypes.c_void_p, ctypes.c_double]
+                                               ctypes.c_void_p, ctypes.c_double,
+                                               ctypes.c_double, ctypes.c_double]
         except Exception as e:
             log("Klangregelung nicht verfügbar:", e)
         self.gains = (0.0, 0.0)
+        self.balance = 0.0
+        self.gl = self.gr = 1.0
         self.coefs = (ctypes.c_double * 10)()
         self.state = (ctypes.c_double * 8)()
         self.pre = 1.0
@@ -117,6 +121,15 @@ class Klang:
         return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
 
     def _reload(self, force=False):
+        bal = self._read(self.BALANCE_FILE)
+        if bal != self.balance or force:
+            # Die Seite, zu der geschoben wird, bleibt unverändert; nur die andere wird leiser
+            # (bei ±10 ganz stumm). So bleibt nichts übersteuert.
+            self.gl = 1.0 - max(0.0, bal) / 10.0
+            self.gr = 1.0 - max(0.0, -bal) / 10.0
+            if not force or bal != 0.0:
+                log(f"Balance: {bal:+.1f} (links {self.gl * 100:.0f} %, rechts {self.gr * 100:.0f} %)")
+            self.balance = bal
         gains = tuple(self._read(p) for p in self.FILES)
         if gains == self.gains and not force:
             return
@@ -137,13 +150,14 @@ class Klang:
         if t >= self.next_check:
             self.next_check = t + 0.5
             self._reload()
-        if self.lib is None or self.gains == (0.0, 0.0):
+        if self.lib is None or (self.gains == (0.0, 0.0) and self.balance == 0.0):
             return pcm
         buf = bytearray(pcm)
         frames = len(buf) // FRAME_BYTES
         if frames:
             cbuf = (ctypes.c_char * len(buf)).from_buffer(buf)
-            self.lib.klang_process(ctypes.addressof(cbuf), frames, self.coefs, self.state, self.pre)
+            self.lib.klang_process(ctypes.addressof(cbuf), frames, self.coefs, self.state, self.pre,
+                                   self.gl, self.gr)
             del cbuf
         return bytes(buf)
 
