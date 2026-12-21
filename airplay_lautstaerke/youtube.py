@@ -13,7 +13,7 @@ Der Ton läuft dabei über die Tonausgabe des Apple TV („Küche Ton“ → Yam
 Steuern (Pause, Spulen, Beenden) mit der Apple-Fernbedienung, oder per MQTT <topic>/youtube/stop.
 Zustand unter <topic>/youtube/status, Titel unter <topic>/youtube/titel.
 """
-import asyncio, json, os, shutil, signal, socket, struct, subprocess, sys, time
+import asyncio, json, os, shutil, signal, socket, struct, subprocess, sys, threading, time
 
 from aiohttp import web
 import pyatv
@@ -104,7 +104,152 @@ def hole_adressen(url, versuch=0):
     v = teile[0]
     log(f"„{info.get('title')}“ – {v.get('format_id')} {v.get('width')}x{v.get('height')} "
         f"{v.get('vcodec')} / {teile[-1].get('acodec')}")
-    return info.get("title") or url, quellen
+    return info.get("title") or url, quellen, teile
+
+
+def frische_adresse(url, fid, versuch=0):
+    """Neue Download-Adresse für genau dieses Format (gleiche Datei, gleiche Bytes) holen."""
+    import yt_dlp
+    opts = {"format": fid, "quiet": True, "no_warnings": True, "noplaylist": True,
+            "js_runtimes": {"node": {}}, "skip_download": True, "cachedir": CACHE_DIR}
+    clients = [None, None, ["web_safari", "mweb"], ["ios", "tv_simply"]]
+    c = clients[versuch % len(clients)]
+    if c:
+        opts["extractor_args"] = {"youtube": {"player_client": c}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next(e for e in info["entries"] if e)
+    teile = info.get("requested_formats") or [info]
+    for f in teile:
+        if str(f.get("format_id")) == str(fid):
+            return f
+    return None
+
+
+def _clen(fmt):
+    """Dateigröße eines Formats: aus yt-dlp oder aus dem clen-Parameter der Adresse."""
+    if fmt.get("filesize"):
+        return int(fmt["filesize"])
+    from urllib.parse import urlparse, parse_qs
+    try:
+        return int(parse_qs(urlparse(fmt.get("url", "")).query)["clen"][0])
+    except Exception:
+        return None
+
+
+class Lader(threading.Thread):
+    """Lädt ein Format (Bild oder Ton) in 10-MB-Stücken und schreibt es lückenlos in eine Pipe zu ffmpeg.
+    Bricht die Verbindung ab oder sperrt YouTube die Adresse (403), holt er frische Adressen und
+    macht genau an der Abbruchstelle weiter – ffmpeg und der Apple TV merken davon nichts."""
+    STUECK = 10 * 1024 * 1024
+    MAX_FEHLER = 12
+
+    def __init__(self, seiten_url, fmt, fd, art):
+        super().__init__(daemon=True)
+        self.seiten_url = seiten_url
+        self.fid = str(fmt.get("format_id"))
+        self.adresse = fmt["url"]
+        self.kopf = dict(fmt.get("http_headers") or {})
+        self.gesamt = _clen(fmt)
+        self.fd = fd
+        self.art = art
+        self.pos = 0
+        self.stop = threading.Event()
+        self.fertig = False
+        self.aufgegeben = False
+
+    def _mb(self, n):
+        return f"{n / 1048576:.0f} MB"
+
+    def _stand(self):
+        if self.gesamt:
+            return f"{self._mb(self.pos)} von {self._mb(self.gesamt)} ({100 * self.pos / self.gesamt:.0f} %)"
+        return self._mb(self.pos)
+
+    def _erneuern(self, versuch):
+        try:
+            neu = frische_adresse(self.seiten_url, self.fid, versuch)
+        except Exception as e:
+            log(f"Download {self.art}: neue Adresse fehlgeschlagen: {str(e)[:150]}")
+            return False
+        if neu is None or not neu.get("url"):
+            log(f"Download {self.art}: Format {self.fid} nicht mehr angeboten")
+            return False
+        g = _clen(neu)
+        if self.gesamt and g and g != self.gesamt:
+            log(f"Download {self.art}: neue Adresse hat andere Dateigröße ({g} statt {self.gesamt}) – nicht nutzbar")
+            return False
+        self.adresse = neu["url"]
+        self.kopf = dict(neu.get("http_headers") or {})
+        log(f"Download {self.art}: frische Adresse geholt, weiter ab {self._stand()}")
+        return True
+
+    def run(self):
+        import urllib.request, urllib.error
+        t0 = time.monotonic()
+        fehler = 0
+        erneuert = 0
+        try:
+            out = os.fdopen(self.fd, "wb", buffering=0)
+        except Exception:
+            return
+        try:
+            while not self.stop.is_set():
+                if self.gesamt and self.pos >= self.gesamt:
+                    break
+                ende = self.pos + self.STUECK - 1
+                if self.gesamt:
+                    ende = min(ende, self.gesamt - 1)
+                try:
+                    req = urllib.request.Request(self.adresse,
+                                                 headers={**self.kopf, "Range": f"bytes={self.pos}-{ende}"})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        if r.status == 200 and self.pos > 0:
+                            raise IOError("Server ignoriert die Bereichsanfrage")
+                        if self.gesamt is None:
+                            cr = r.headers.get("Content-Range", "")
+                            if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+                                self.gesamt = int(cr.rsplit("/", 1)[1])
+                        bekommen = 0
+                        while not self.stop.is_set():
+                            b = r.read(262144)
+                            if not b:
+                                break
+                            out.write(b)
+                            self.pos += len(b)
+                            bekommen += len(b)
+                    if bekommen == 0:
+                        if self.gesamt is None:
+                            break          # Größe unbekannt und nichts mehr gekommen = Ende
+                        raise IOError("leere Antwort")
+                    fehler = 0
+                except (BrokenPipeError, ValueError):
+                    return                 # ffmpeg ist beendet (Video gestoppt)
+                except Exception as e:
+                    if self.stop.is_set():
+                        return
+                    fehler += 1
+                    code = getattr(e, "code", None)
+                    grund = f"HTTP {code}" if code else (str(e)[:120] or type(e).__name__)
+                    log(f"Download {self.art} abgebrochen bei {self._stand()}: {grund} – Versuch {fehler}")
+                    if fehler > self.MAX_FEHLER:
+                        self.aufgegeben = True
+                        log(f"Download {self.art}: aufgegeben bei {self._stand()}")
+                        return
+                    time.sleep(min(2 * fehler, 10))
+                    # gesperrte/abgelaufene Adresse sofort erneuern, sonst ab dem zweiten Fehler
+                    if code in (403, 404, 410) or fehler >= 2:
+                        self._erneuern(erneuert)
+                        erneuert += 1
+            if not self.stop.is_set():
+                self.fertig = True
+                log(f"Download {self.art} fertig: {self._mb(self.pos)} in {time.monotonic() - t0:.0f} s")
+        finally:
+            try:
+                out.close()
+            except Exception:
+                pass
 
 
 # ---------- Wiedergabe auf dem Apple TV ----------
@@ -113,10 +258,37 @@ class Lauf:
         self.stop = asyncio.Event()
         self.segmente_geholt = 0
         self.proto = None
+        self.position = None        # zuletzt gemeldete Abspielposition (s)
+        self.unterbrochen = False   # per „unterbrechen“ beendet → zum Weiterschauen bereithalten
 
 
 AKTUELL = None
 KOPPLUNG = None
+
+
+async def position_holen(proto):
+    """Aktuelle Abspielposition (s) vom Apple TV, oder None."""
+    try:
+        info = await asyncio.wait_for(proto.playbackInfo(), 1.5)
+    except Exception:
+        return None
+    inner = info.get("info", info) if isinstance(info, dict) else {}
+    datum = inner.get("estimatedDate") if isinstance(inner, dict) else None
+    start = _startdatum()
+    if datum is not None and start is not None and hasattr(datum, "timestamp"):
+        import datetime as _dt
+        if datum.tzinfo is None:
+            datum = datum.replace(tzinfo=_dt.timezone.utc)
+        p = datum.timestamp() - start
+        if p >= -1.0:
+            return max(p, 0.0)
+    pos, _ = _finde_position(info)
+    return pos
+
+
+def zeit_text(s):
+    s = int(max(s, 0))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
 async def _warten(self):
@@ -128,6 +300,7 @@ async def _warten(self):
     zustand = None
     beginn = time.monotonic()
     gespielt = False
+    letzte_abfrage = 0.0
     while w is not None and not w.stop.is_set():
         if w.segmente_geholt == 0 and time.monotonic() - beginn > 20:
             log("Apple TV holt nach 20 s noch keine Videodaten")
@@ -141,6 +314,11 @@ async def _warten(self):
             zustand = neu
         if neu in ("playing", "paused"):
             gespielt = True
+            if time.monotonic() - letzte_abfrage > 2:
+                letzte_abfrage = time.monotonic()
+                p = await position_holen(proto)
+                if p is not None:
+                    w.position = p
         if neu == "stopped" and (gespielt or time.monotonic() - beginn > 10):
             break
         try:
@@ -230,6 +408,7 @@ TON_PORT = 5612
 TON_RATE = 44100
 TON_BYTES = 4                       # S16_LE Stereo
 VERSATZ_DATEI = "/data/youtube_versatz"
+BEREIT_MIN = 10                     # so lange bleibt ein vorzeitig beendetes Video zum Weiterschauen bereit
 VORLAUF = 2.5                       # so viele Sekunden Ton liegen beim Sender bereit
 START_VORLAUF = 0.85                # frühester hörbarer Einsatz nach Play (Puffer des Yamaha)
 
@@ -509,6 +688,8 @@ class Player:
         self.atv = None
         self.lader = []
         self.ton = None
+        self.start_pos = 0.0
+        self.fortsetzen_ev = None
 
     async def suche(self, ziel):
         """Ziel aus Home Assistant holen, ggf. wecken und im Netz finden."""
@@ -596,7 +777,7 @@ class Player:
         """Adressen holen und Videostrom bauen. True = bereit, False = nochmal versuchen, None = aufgeben."""
         try:
             t0 = time.monotonic()
-            titel, quellen = await self.loop.run_in_executor(None, hole_adressen, url, versuch)
+            titel, quellen, teile = await self.loop.run_in_executor(None, hole_adressen, url, versuch)
             log(f"Adressen geholt in {time.monotonic() - t0:.1f} s")
         except Exception as e:
             msg = str(e).replace("\n", " ")[:180]
@@ -609,19 +790,29 @@ class Player:
 
         shutil.rmtree(HLS_DIR, ignore_errors=True)
         os.makedirs(HLS_DIR, exist_ok=True)
-        # yt-dlp lädt Bild und Ton selbst (gleiche Verbindung wie beim Abrufen, Drosselung umgangen)
-        # und schreibt sie in Pipes, aus denen ffmpeg den HLS-Strom baut
+        # Bild und Ton werden in 10-MB-Stücken geladen und in Pipes geschrieben, aus denen ffmpeg den
+        # HLS-Strom baut. Eigener Lader mit Wächter: bricht der Download mittendrin ab (Verbindung weg,
+        # Adresse gesperrt), holt er frische Adressen und macht an der Abbruchstelle weiter.
+        # Nur bei Formaten, die nicht als einfache Datei kommen, lädt wie bisher yt-dlp selbst.
         self.lader = []
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info" if DEBUG else "error", "-nostdin"]
         lesen = []
-        for fid in quellen:
+        for i, fid in enumerate(quellen):
+            fmt = teile[i] if i < len(teile) else {}
+            art = "Bild" if i == 0 and len(quellen) > 1 else ("Ton" if len(quellen) > 1 else "Video")
             r, w = os.pipe()
-            self.lader.append(subprocess.Popen(
-                ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
-                 "--quiet", "--no-warnings", "--js-runtimes", "node", "--cache-dir", CACHE_DIR,
-                 "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
-                stdin=subprocess.DEVNULL, stdout=w))
-            os.close(w)
+            if fmt.get("url") and str(fmt.get("protocol", "https")) in ("https", "http"):
+                ld = Lader(url, fmt, w, art)
+                ld.start()
+                self.lader.append(ld)
+            else:
+                log(f"Download {art}: Format {fid} ({fmt.get('protocol')}) über yt-dlp")
+                self.lader.append(subprocess.Popen(
+                    ["/opt/venv/bin/yt-dlp", "--load-info-json", INFO_JSON, "-f", fid, "-o", "-",
+                     "--quiet", "--no-warnings", "--js-runtimes", "node", "--cache-dir", CACHE_DIR,
+                     "--http-chunk-size", "10M", "--retries", "10", "--fragment-retries", "10"],
+                    stdin=subprocess.DEVNULL, stdout=w))
+                os.close(w)
             lesen.append(r)
             cmd += ["-i", f"pipe:{r}"]
         if len(quellen) > 1:
@@ -671,41 +862,49 @@ class Player:
                 info, conf = await suche
             except Exception:
                 info, conf = None, None
-            if conf is None:
-                info, conf = await self.suche(ziel)
-            if conf is None:
-                return
-            host = str(conf.address)
-            for proto, cred in info["credentials"].items():
+            try:
+                with open(INFO_JSON) as fh:
+                    dauer = float(json.load(fh).get("duration") or 0)
+            except Exception:
+                dauer = 0.0
+            self.start_pos = 0.0
+            while True:
+                if conf is None:
+                    info, conf = await self.suche(ziel)
+                if conf is None:
+                    return
+                await self._abspielen(info, conf, ziel)
+                log("Wiedergabe auf dem Apple TV beendet")
+                # Mittendrin beendet (z. B. aus Versehen „Zurück“ gedrückt)? Dann Video bereithalten.
+                lauf = self.lauf
+                pos = lauf.position if lauf is not None else None
+                if (lauf is None or (lauf.stop.is_set() and not lauf.unterbrochen) or pos is None
+                        or pos < 20 or (dauer and pos > dauer - 20)):
+                    break
+                await self._verbindung_trennen()
+                conf = None
+                titel = ""
                 try:
-                    svc = conf.get_service(Protocol(proto))
-                    if svc is not None:
-                        svc.credentials = cred
-                except ValueError:
+                    with open(INFO_JSON) as fh:
+                        titel = json.load(fh).get("title") or ""
+                except Exception:
                     pass
-            eigene = kopplungen().get(_norm(ziel))
-            if eigene and conf.get_service(Protocol.AirPlay) is not None:
-                conf.get_service(Protocol.AirPlay).credentials = eigene
-            for svc in conf.services:
-                if svc.protocol != Protocol.AirPlay:
-                    try:
-                        svc.enabled = False
-                    except Exception:
-                        pass
-            log(f"Gefunden: {conf.name} ({conf.address})")
-            self.atv = await pyatv.connect(conf, self.loop)
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect((str(conf.address), 7000))
-            ip = s.getsockname()[0]
-            s.close()
-            self.lauf = Lauf()
-            AKTUELL = self.lauf
-            if _norm(ziel) == "kueche":
-                self.ton = self.loop.create_task(TonSync(self.lauf).laufen())
-            status("läuft" if _norm(ziel) == "kueche" else f"läuft ({info['name']})")
-            log(f"Video an {info['name']} ({host}): http://{ip}:{HTTP_PORT}/live.m3u8")
-            await self.atv.stream.play_url(f"http://{ip}:{HTTP_PORT}/live.m3u8")
-            log("Wiedergabe auf dem Apple TV beendet")
+                log(f"Vorzeitig beendet bei {zeit_text(pos)} – Video bleibt {BEREIT_MIN} Min. zum Weiterschauen bereit")
+                status(f"beendet bei {zeit_text(pos)}")
+                pub(f"{TOPIC}/youtube/unterbrochen", json.dumps(
+                    {"position": round(pos), "zeit": zeit_text(pos), "titel": titel, "ziel": _norm(ziel)},
+                    ensure_ascii=False), retain=False)
+                self.fortsetzen_ev = asyncio.Event()
+                try:
+                    await asyncio.wait_for(self.fortsetzen_ev.wait(), BEREIT_MIN * 60)
+                except asyncio.TimeoutError:
+                    log("Nicht weitergeschaut – Video wird verworfen")
+                    break
+                finally:
+                    self.fortsetzen_ev = None
+                self.start_pos = max(pos - 6, 0.0)   # ein paar Sekunden zurück (Apple TV lief nach „Zurück“ kurz unsichtbar weiter)
+                log(f"Weiterschauen ab {zeit_text(self.start_pos)}")
+                status("lädt")
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -715,6 +914,75 @@ class Player:
             return
         await self._aufraeumen()
         status("aus")
+
+    async def _abspielen(self, info, conf, ziel):
+        global AKTUELL
+        host = str(conf.address)
+        for proto, cred in info["credentials"].items():
+            try:
+                svc = conf.get_service(Protocol(proto))
+                if svc is not None:
+                    svc.credentials = cred
+            except ValueError:
+                pass
+        eigene = kopplungen().get(_norm(ziel))
+        if eigene and conf.get_service(Protocol.AirPlay) is not None:
+            conf.get_service(Protocol.AirPlay).credentials = eigene
+        for svc in conf.services:
+            if svc.protocol != Protocol.AirPlay:
+                try:
+                    svc.enabled = False
+                except Exception:
+                    pass
+        log(f"Gefunden: {conf.name} ({conf.address})")
+        self.atv = await pyatv.connect(conf, self.loop)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((str(conf.address), 7000))
+        ip = s.getsockname()[0]
+        s.close()
+        self.lauf = Lauf()
+        AKTUELL = self.lauf
+        if _norm(ziel) == "kueche":
+            self.ton = self.loop.create_task(TonSync(self.lauf).laufen())
+        status("läuft" if _norm(ziel) == "kueche" else f"läuft ({info['name']})")
+        log(f"Video an {info['name']} ({host}): http://{ip}:{HTTP_PORT}/live.m3u8"
+            + (f" ab {zeit_text(self.start_pos)}" if self.start_pos else ""))
+        await self.atv.stream.play_url(f"http://{ip}:{HTTP_PORT}/live.m3u8")
+
+    async def _verbindung_trennen(self):
+        """Nur die Verbindung zum Apple TV und den Ton beenden – Videostrom und Download laufen weiter."""
+        global AKTUELL
+        if self.lauf is not None:
+            self.lauf.stop.set()
+        if self.ton is not None:
+            try:
+                await asyncio.wait_for(self.ton, 2)
+            except Exception:
+                self.ton.cancel()
+            self.ton = None
+        if self.atv is not None:
+            try:
+                self.atv.close()
+            except Exception:
+                pass
+            self.atv = None
+        AKTUELL = None
+        self.lauf = None
+
+    def unterbrechen(self):
+        """Wiedergabe beenden, Video aber zum Weiterschauen bereithalten (z. B. nach „Zurück“)."""
+        if self.lauf is None:
+            return False
+        self.lauf.unterbrochen = True
+        self.lauf.stop.set()          # beendet das Warten in play_url → Verbindung zum Apple TV wird geschlossen
+        return True
+
+    def fortsetzen(self):
+        if self.fortsetzen_ev is None:
+            log("Weiterschauen: kein unterbrochenes Video bereit")
+            return False
+        self.fortsetzen_ev.set()
+        return True
 
     async def _aufraeumen(self):
         global AKTUELL
@@ -741,7 +1009,9 @@ class Player:
                     self.ffmpeg.kill()
             self.ffmpeg = None
         for p in self.lader:
-            if p.poll() is None:
+            if isinstance(p, Lader):
+                p.stop.set()
+            elif p.poll() is None:
                 p.kill()
         self.lader = []
         AKTUELL = None
@@ -776,8 +1046,9 @@ async def http_server(player):
         except FileNotFoundError:
             raise web.HTTPNotFound()
         # von vorne beginnen, nicht am „Live“-Ende des noch wachsenden Stroms
+        # beim Weiterschauen an der gemerkten Stelle beginnen
         if "#EXT-X-START" not in text:
-            text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n", 1)
+            text = text.replace("#EXTM3U\n", f"#EXTM3U\n#EXT-X-START:TIME-OFFSET={player.start_pos:.1f},PRECISE=YES\n", 1)
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
@@ -805,7 +1076,7 @@ async def mqtt_befehle(player):
     while True:
         proc = await asyncio.create_subprocess_exec(
             "mosquitto_sub", *mqtt_args(), "-v", "-t", f"{TOPIC}/youtube/play", "-t", f"{TOPIC}/youtube/stop",
-            "-t", f"{TOPIC}/youtube/koppeln", "-t", f"{TOPIC}/youtube/code",
+            "-t", f"{TOPIC}/youtube/koppeln", "-t", f"{TOPIC}/youtube/code", "-t", f"{TOPIC}/youtube/fortsetzen", "-t", f"{TOPIC}/youtube/unterbrechen",
             "-t", f"{TOPIC}/youtube/versatz/set", "-t", f"{TOPIC}/sender/trennen",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         async for raw in proc.stdout:
@@ -834,6 +1105,15 @@ async def mqtt_befehle(player):
                     pub(f"{TOPIC}/youtube/versatz", f"{wert:.3f}")
                 except ValueError:
                     pass
+                continue
+            if topic.endswith("/unterbrechen"):
+                log("Unterbrechen per MQTT")
+                if not player.unterbrechen():
+                    await player.beenden()
+                continue
+            if topic.endswith("/fortsetzen"):
+                log("Weiterschauen per MQTT")
+                player.fortsetzen()
                 continue
             if topic.endswith("/code"):
                 await player.code(msg.strip())

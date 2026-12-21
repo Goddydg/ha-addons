@@ -103,3 +103,13 @@ abwechselnd links (1,5 s) und rechts (2,5 s) mit 0,5 s Pause über denselben Weg
 Bass, Höhen und Balance wirken mit. Solange der Testton läuft, wird der Ton des Apple TV ignoriert.
 Rückmeldung unter `<topic>/testton` (`läuft` / `aus`). Links ist kürzer als rechts, damit eine Messseite
 mit dem Handy-Mikrofon die Seiten auseinanderhalten kann.
+
+## Download-Wächter und Weiterschauen (ab 5.12.0)
+- YouTube-Videos werden in 10-MB-Stücken geladen. Bricht der Download mittendrin ab (Verbindung weg oder
+  Adresse von YouTube gesperrt), holt die App frische Adressen und lädt genau an der Abbruchstelle weiter.
+  Jeder Abbruch steht mit Grund und Stand im Protokoll.
+- Wird ein Video vorzeitig beendet (z. B. aus Versehen „Zurück“ gedrückt), bleibt es 10 Minuten bereit.
+  Die App meldet das per MQTT an `<topic>/youtube/unterbrochen` (JSON mit Position, Zeit, Titel, Raum).
+  `<topic>/youtube/fortsetzen` spielt es an dieser Stelle weiter, `<topic>/youtube/unterbrechen`
+  beendet die Wiedergabe so, dass sie fortgesetzt werden kann (`stop` verwirft das Video wie bisher).
+- Das Protokoll wird nicht mehr alle 2 Sekunden mit AirPlay-Anfragen („/feedback“) gefüllt.

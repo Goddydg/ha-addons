@@ -55,7 +55,11 @@ RUN apk add --no-cache cmake gstreamer-dev gst-plugins-base-dev gst-plugins-base
 ARG PYATV_REF=8848ad3fd9ae46b8eb733bfc667b536a28f04c5a
 RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir "https://github.com/postlund/pyatv/archive/${PYATV_REF}.tar.gz" \
- && /opt/venv/bin/pip install --no-cache-dir "srptools==1.0.1"
+ && /opt/venv/bin/pip install --no-cache-dir "srptools==1.0.1" \
+ && F="$(/opt/venv/bin/python3 -c 'import pyatv.support.http as h; print(h.__file__)')" \
+ && sed -i 's/^\([[:space:]]*\)print(/\1pass  # print(/' "$F" \
+ && ! grep -q '^[[:space:]]*print(' "$F"
+# (der Pull-Request-Stand gibt jede AirPlay-Anfrage per print aus – alle 2 s „/feedback“, flutet das Protokoll)
 
 # ---------- YouTube direkt auf den Apple TV (ab 5.4.0) ----------
 # yt-dlp braucht für YouTube eine JavaScript-Laufzeit (Node.js); wird beim Start der App aktualisiert
