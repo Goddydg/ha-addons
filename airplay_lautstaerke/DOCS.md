@@ -91,3 +91,11 @@ spielt tvOS auf beiden. Der Dienst `ausgabe.py` bleibt (ab 5.9.1) mit der Kopplu
 verbunden, bekommt jede Änderung der Tonausgabe sofort gemeldet und stellt auf „Küche Ton“ allein, sobald
 weitere Lautsprecher mit gewählt sind. Zusätzlich prüft er bei den Verbindungsmeldungen von Shairport Sync
 (`<topic>/active_start`, `<topic>/play_start`). Im Protokoll mit `[Ausgabe]` markiert.
+
+## Testton für die Balance (ab 5.10.0)
+
+`<topic>/testton/set` = `start` (60 s), eine Sekundenzahl (5–300) oder `stop`. Spielt rosa Rauschen
+abwechselnd links (1,5 s) und rechts (2,5 s) mit 0,5 s Pause über denselben Weg wie den YouTube-Ton –
+Bass, Höhen und Balance wirken mit. Solange der Testton läuft, wird der Ton des Apple TV ignoriert.
+Rückmeldung unter `<topic>/testton` (`läuft` / `aus`). Links ist kürzer als rechts, damit eine Messseite
+mit dem Handy-Mikrofon die Seiten auseinanderhalten kann.
