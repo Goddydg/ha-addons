@@ -62,6 +62,6 @@ RUN python3 -m venv /opt/venv \
 RUN apk add --no-cache nodejs \
  && /opt/venv/bin/pip install --no-cache-dir "yt-dlp[default]"
 
-COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh spiegel.py spiegel_versatz_listener.sh youtube.py /
-RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh /spiegel.py /spiegel_versatz_listener.sh /youtube.py
+COPY start.sh raop_sender.py versatz_listener.sh klang_listener.sh spiegel.py spiegel_versatz_listener.sh youtube.py ausgabe.py /
+RUN chmod 755 /start.sh /raop_sender.py /versatz_listener.sh /klang_listener.sh /spiegel.py /spiegel_versatz_listener.sh /youtube.py /ausgabe.py
 ENTRYPOINT ["/start.sh"]

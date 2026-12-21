@@ -133,6 +133,10 @@ if [ "$FWD" = 1 ]; then
 fi
 /versatz_listener.sh &
 /klang_listener.sh &
+if [ "$FWD" = 1 ]; then
+  # Wird „Küche Ton“ gewählt, Fernseher-Lautsprecher am Apple TV abwählen (nur „Küche Ton“)
+  ( while true; do AUSGABE_NAME="$NAME" /ausgabe.py; echo "Ausgabe-Wächter neu gestartet"; sleep 5; done ) &
+fi
 if [ "$SPIEGEL" = "true" ] && [ "$FWD" = 1 ]; then
   /spiegel_versatz_listener.sh &
   ( while true; do /spiegel.py; echo "Spiegel-Empfänger neu gestartet"; sleep 3; done ) &
