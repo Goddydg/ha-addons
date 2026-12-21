@@ -87,6 +87,7 @@ Die Seite, zu der geschoben wird, bleibt unverändert; die andere wird gleichmä
 ## Nur „Küche Ton“ als Tonausgabe (ab 5.9.0)
 
 Wird am Küchen-Apple-TV „Küche Ton“ gewählt, während noch der Fernseher als Lautsprecher aktiv ist,
-spielt tvOS auf beiden. Der Dienst `ausgabe.py` hört auf die Verbindungsmeldungen von Shairport Sync
-(`<topic>/active_start`, `<topic>/play_start`), verbindet sich mit der Kopplung aus Home Assistant mit
-dem Apple TV und stellt die Tonausgabe auf „Küche Ton“ allein. Im Protokoll mit `[Ausgabe]` markiert.
+spielt tvOS auf beiden. Der Dienst `ausgabe.py` bleibt (ab 5.9.1) mit der Kopplung aus Home Assistant dauerhaft mit dem Apple TV
+verbunden, bekommt jede Änderung der Tonausgabe sofort gemeldet und stellt auf „Küche Ton“ allein, sobald
+weitere Lautsprecher mit gewählt sind. Zusätzlich prüft er bei den Verbindungsmeldungen von Shairport Sync
+(`<topic>/active_start`, `<topic>/play_start`). Im Protokoll mit `[Ausgabe]` markiert.
