@@ -154,6 +154,7 @@ class Lader(threading.Thread):
         self.gesamt = _clen(fmt)
         self.fd = fd
         self.art = art
+        self.frei_ab = float(fmt.get("available_at") or 0)
         self.pos = 0
         self.stop = threading.Event()
         self.fertig = False
@@ -182,6 +183,7 @@ class Lader(threading.Thread):
             return False
         self.adresse = neu["url"]
         self.kopf = dict(neu.get("http_headers") or {})
+        self.frei_ab = float(neu.get("available_at") or 0)
         log(f"Download {self.art}: frische Adresse geholt, weiter ab {self._stand()}")
         return True
 
@@ -201,6 +203,14 @@ class Lader(threading.Thread):
                 ende = self.pos + self.STUECK - 1
                 if self.gesamt:
                     ende = min(ende, self.gesamt - 1)
+                # YouTube gibt frische Adressen erst nach ein paar Sekunden frei, vorher kommt HTTP 403
+                warten = self.frei_ab - time.time()
+                self.frei_ab = 0
+                if warten > 0:
+                    warten = min(warten + 0.3, 30)
+                    log(f"Download {self.art}: YouTube gibt die Adresse in {warten:.1f} s frei")
+                    if self.stop.wait(warten):
+                        return
                 try:
                     req = urllib.request.Request(self.adresse,
                                                  headers={**self.kopf, "Range": f"bytes={self.pos}-{ende}"})
@@ -372,7 +382,7 @@ async def _warten(self):
             if steht_seit is None:
                 steht_seit = time.monotonic()
             pos = w.position
-            if pos is not None and time.monotonic() - steht_seit > HAENGER_NEU:
+            if pos is not None and time.monotonic() - steht_seit > (HAENGER_NEU if not w.liste_ganz else HAENGER_NEU_GANZ):
                 da, ganz = liste_info(liste_lesen())
                 # nur wenn wirklich noch Video da ist (sonst lädt der Download noch oder es ist zu Ende)
                 if da - pos > (3 if ganz else 15):
@@ -474,9 +484,11 @@ TON_BYTES = 4                       # S16_LE Stereo
 VERSATZ_DATEI = "/data/youtube_versatz"
 BEREIT_MIN = 10                     # so lange bleibt ein vorzeitig beendetes Video zum Weiterschauen bereit
 VORLAUF = 2.5                       # so viele Sekunden Ton liegen beim Sender bereit
+VOLL_LADEN = 40                     # so lange höchstens auf das vollständig geladene Video warten (s)
 ZIELDAUER = 10                      # feste TARGETDURATION der HLS-Liste (s)
 HAENGER_TON = 1.5                   # steht das Bild so lange, hält auch der Ton an
 HAENGER_NEU = 8.0                   # steht es so lange, obwohl weiter Video da ist: neu ansetzen
+HAENGER_NEU_GANZ = 4.0              # … wenn der Apple TV die ganze Liste kennt (dann kommt von allein nichts mehr)
 START_VORLAUF = 0.85                # frühester hörbarer Einsatz nach Play (Puffer des Yamaha)
 
 
@@ -910,11 +922,15 @@ class Player:
             if time.monotonic() - beginn > 60:
                 return False
             await asyncio.sleep(0.2)
-        # drei Höchstdauern Vorrat, damit der Apple TV bis zum nächsten Nachlesen der Liste genug hat
-        while time.monotonic() - beginn < 15 and self.ffmpeg.poll() is None:
-            if liste_info(liste_lesen())[0] >= 3 * ZIELDAUER:
+        # Erst starten, wenn das Video ganz geladen ist: Bekommt der Apple TV eine noch wachsende Liste, lädt er
+        # nur den ersten Puffer (gut 3 Min.) und holt danach nichts mehr – das Bild bleibt dort stehen.
+        # Nur bei sehr langem Laden geht es vorher los; dann greift bei Bedarf der Bild-Wächter.
+        while time.monotonic() - beginn < VOLL_LADEN and self.ffmpeg.poll() is None:
+            if liste_info(liste_lesen())[1]:
                 break
             await asyncio.sleep(0.1)
+        laenge, ganz = liste_info(liste_lesen())
+        log(f"Geladen: {zeit_text(laenge)}" + (" (vollständig)" if ganz else " – lädt beim Abspielen weiter"))
         return True
 
     async def _ablauf(self, url, ziel="kueche"):
