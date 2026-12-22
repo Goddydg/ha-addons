@@ -259,6 +259,11 @@ class Lauf:
         self.segmente_geholt = 0
         self.proto = None
         self.position = None        # zuletzt gemeldete Abspielposition (s)
+        self.haenger = False        # Bild steht, obwohl weiter Video da ist → selbst neu ansetzen
+        self.liste_bis = 0.0        # bis zu dieser Stelle (s) kennt der Apple TV das Video
+        self.liste_ganz = False     # Apple TV hat die vollständige Liste bekommen
+        self.liste_zeit = 0.0       # wann er die Liste zuletzt geholt hat
+        self.letztes_segment = ""
         self.unterbrochen = False   # per „unterbrechen“ beendet → zum Weiterschauen bereithalten
 
 
@@ -286,6 +291,41 @@ async def position_holen(proto):
     return pos
 
 
+def liste_info(text):
+    """(Länge in s, vollständig?) einer HLS-Liste."""
+    laenge = 0.0
+    for l in text.splitlines():
+        if l.startswith("#EXTINF:"):
+            try:
+                laenge += float(l[8:].split(",")[0])
+            except ValueError:
+                pass
+    return laenge, "#EXT-X-ENDLIST" in text
+
+
+def liste_aufbereiten(text, start_pos):
+    """Startstelle eintragen und die Abschnitts-Höchstdauer festschreiben.
+    ffmpeg erhöht TARGETDURATION, während das Video noch lädt – laut HLS-Regeln darf sie sich nie ändern."""
+    zeilen = []
+    for l in text.splitlines():
+        if l.startswith("#EXT-X-TARGETDURATION:"):
+            l = f"#EXT-X-TARGETDURATION:{max(ZIELDAUER, int(l.split(':', 1)[1]))}"
+        zeilen.append(l)
+        # von vorne beginnen, nicht am „Live“-Ende des noch wachsenden Stroms;
+        # beim Weiterschauen an der gemerkten Stelle
+        if l == "#EXTM3U" and "#EXT-X-START" not in text:
+            zeilen.append(f"#EXT-X-START:TIME-OFFSET={start_pos:.1f},PRECISE=YES")
+    return "\n".join(zeilen) + "\n"
+
+
+def liste_lesen():
+    try:
+        with open(f"{HLS_DIR}/live.m3u8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def zeit_text(s):
     s = int(max(s, 0))
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
@@ -301,6 +341,8 @@ async def _warten(self):
     beginn = time.monotonic()
     gespielt = False
     letzte_abfrage = 0.0
+    steht_seit = None               # seit wann das Bild beim Nachladen steht
+    steht_pos = None
     while w is not None and not w.stop.is_set():
         if w.segmente_geholt == 0 and time.monotonic() - beginn > 20:
             log("Apple TV holt nach 20 s noch keine Videodaten")
@@ -319,6 +361,28 @@ async def _warten(self):
                 p = await position_holen(proto)
                 if p is not None:
                     w.position = p
+        if neu == "loading" and gespielt:
+            if time.monotonic() - letzte_abfrage > 1:
+                letzte_abfrage = time.monotonic()
+                p = await position_holen(proto)
+                if p is not None:
+                    if steht_pos is None or abs(p - steht_pos) > 0.3:
+                        steht_pos, steht_seit = p, time.monotonic()
+                    w.position = p
+            if steht_seit is None:
+                steht_seit = time.monotonic()
+            pos = w.position
+            if pos is not None and time.monotonic() - steht_seit > HAENGER_NEU:
+                da, ganz = liste_info(liste_lesen())
+                # nur wenn wirklich noch Video da ist (sonst lädt der Download noch oder es ist zu Ende)
+                if da - pos > (3 if ganz else 15):
+                    log(f"Bild steht bei {zeit_text(pos)}, geladen bis {zeit_text(da)}. Apple TV kennt die Liste bis "
+                        f"{zeit_text(w.liste_bis)}{' (vollständig)' if w.liste_ganz else ''}, zuletzt geholt vor "
+                        f"{time.monotonic() - w.liste_zeit:.0f} s, letzter Abschnitt {w.letztes_segment} – setze neu an")
+                    w.haenger = True
+                    break
+        else:
+            steht_seit = steht_pos = None
         if neu == "stopped" and (gespielt or time.monotonic() - beginn > 10):
             break
         try:
@@ -410,6 +474,9 @@ TON_BYTES = 4                       # S16_LE Stereo
 VERSATZ_DATEI = "/data/youtube_versatz"
 BEREIT_MIN = 10                     # so lange bleibt ein vorzeitig beendetes Video zum Weiterschauen bereit
 VORLAUF = 2.5                       # so viele Sekunden Ton liegen beim Sender bereit
+ZIELDAUER = 10                      # feste TARGETDURATION der HLS-Liste (s)
+HAENGER_TON = 1.5                   # steht das Bild so lange, hält auch der Ton an
+HAENGER_NEU = 8.0                   # steht es so lange, obwohl weiter Video da ist: neu ansetzen
 START_VORLAUF = 0.85                # frühester hörbarer Einsatz nach Play (Puffer des Yamaha)
 
 
@@ -478,6 +545,7 @@ class TonSync:
         self.proben = []             # (Zeit ns, Position s) seit dem letzten Neuansatz
         self.vorlaeufig = False      # Ton läuft auf Schätzung (Apple TV meldet noch stehende Position)
         self.play_ns = None          # Zeitpunkt des letzten Play
+        self.steht_seit = None       # Rate 0 beim Nachladen: Bild steht
 
     def _send(self, data):
         try:
@@ -630,6 +698,7 @@ class TonSync:
                     self.verwerfen(zustand or "unbekannt")
                 letzte_probe = 0.0               # sofort neue Position holen
                 self.proben = []
+                self.steht_seit = None
                 if zustand == "playing" and letzter_zustand != "loading":
                     self.play_ns = now_ns()
                 letzter_zustand = zustand
@@ -640,6 +709,12 @@ class TonSync:
                     p = await self.probe(proto)
                     if p is not None:
                         t, pos, rate, st = p
+                        if zustand == "loading" and rate == 0.0:
+                            self.steht_seit = self.steht_seit or jetzt
+                            if jetzt - self.steht_seit > HAENGER_TON:
+                                self.verwerfen("Bild steht")
+                        else:
+                            self.steht_seit = None
                         if abs(rate - 1.0) > 0.01:
                             if rate != 0.0 or zustand == "playing":
                                 self.verwerfen(f"Rate {rate}")
@@ -835,6 +910,11 @@ class Player:
             if time.monotonic() - beginn > 60:
                 return False
             await asyncio.sleep(0.2)
+        # drei Höchstdauern Vorrat, damit der Apple TV bis zum nächsten Nachlesen der Liste genug hat
+        while time.monotonic() - beginn < 15 and self.ffmpeg.poll() is None:
+            if liste_info(liste_lesen())[0] >= 3 * ZIELDAUER:
+                break
+            await asyncio.sleep(0.1)
         return True
 
     async def _ablauf(self, url, ziel="kueche"):
@@ -868,6 +948,8 @@ class Player:
             except Exception:
                 dauer = 0.0
             self.start_pos = 0.0
+            neu_angesetzt = 0
+            haenger_pos = None
             while True:
                 if conf is None:
                     info, conf = await self.suche(ziel)
@@ -878,6 +960,18 @@ class Player:
                 # Mittendrin beendet (z. B. aus Versehen „Zurück“ gedrückt)? Dann Video bereithalten.
                 lauf = self.lauf
                 pos = lauf.position if lauf is not None else None
+                if lauf is not None and lauf.haenger and not lauf.stop.is_set() and pos is not None:
+                    # höchstens dreimal an derselben Stelle, danach wie „vorzeitig beendet“ behandeln
+                    neu_angesetzt = neu_angesetzt + 1 if haenger_pos is not None and abs(pos - haenger_pos) < 20 else 1
+                    haenger_pos = pos
+                    if neu_angesetzt <= 3:
+                        await self._verbindung_trennen()
+                        self.start_pos = max(pos - 2, 0.0)
+                        log(f"Neu ansetzen ab {zeit_text(self.start_pos)} (Versuch {neu_angesetzt})")
+                        status("lädt")
+                        conf = None
+                        await asyncio.sleep(0.3)
+                        continue
                 if (lauf is None or (lauf.stop.is_set() and not lauf.unterbrochen) or pos is None
                         or pos < 20 or (dauer and pos > dauer - 20)):
                     break
@@ -1040,15 +1134,13 @@ class Player:
 
 async def http_server(player):
     async def playlist(request):
-        try:
-            with open(f"{HLS_DIR}/live.m3u8") as f:
-                text = f.read()
-        except FileNotFoundError:
+        text = liste_lesen()
+        if not text:
             raise web.HTTPNotFound()
-        # von vorne beginnen, nicht am „Live“-Ende des noch wachsenden Stroms
-        # beim Weiterschauen an der gemerkten Stelle beginnen
-        if "#EXT-X-START" not in text:
-            text = text.replace("#EXTM3U\n", f"#EXTM3U\n#EXT-X-START:TIME-OFFSET={player.start_pos:.1f},PRECISE=YES\n", 1)
+        if player.lauf is not None:
+            player.lauf.liste_bis, player.lauf.liste_ganz = liste_info(text)
+            player.lauf.liste_zeit = time.monotonic()
+        text = liste_aufbereiten(text, player.start_pos)
         return web.Response(text=text, content_type="application/vnd.apple.mpegurl",
                             headers={"Cache-Control": "no-cache"})
 
@@ -1061,6 +1153,7 @@ async def http_server(player):
             raise web.HTTPNotFound()
         if player.lauf is not None:
             player.lauf.segmente_geholt += 1
+            player.lauf.letztes_segment = name
         return web.FileResponse(path, headers={"Content-Type": "video/mp2t", "Cache-Control": "no-cache"})
 
     app = web.Application()
