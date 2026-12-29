@@ -319,7 +319,7 @@ async def doku(req):
 
 
 async def suchen(req):
-    """Im Heimnetz nachsehen, welches Gerät auf Port 10800 antwortet."""
+    """Im Heimnetz den Drucker an seinen bekannten Raise3D-Ports erkennen."""
     try:
         netz = ipaddress.ip_network(req.query.get("netz", "192.168.178.0/24"))
         assert netz.is_private and netz.num_addresses <= 256
@@ -327,16 +327,20 @@ async def suchen(req):
         return web.json_response({"fehler": "Netz ungültig"}, status=400)
     grenze = asyncio.Semaphore(40)
 
-    async def probe(ip):
+    async def probe(ip, port):
         async with grenze:
             try:
-                _, w = await asyncio.wait_for(asyncio.open_connection(str(ip), API_PORT), 1.5)
+                _, w = await asyncio.wait_for(asyncio.open_connection(str(ip), port), 2)
                 w.close()
-                return str(ip)
+                return str(ip), port
             except (OSError, asyncio.TimeoutError):
                 return None
-    return web.json_response(
-        {"gefunden": [x for x in await asyncio.gather(*map(probe, netz.hosts())) if x]})
+    treffer = {}
+    for t in await asyncio.gather(*(probe(ip, p) for ip in netz.hosts()
+                                    for p in (API_PORT, 31625, 31626, 30216))):
+        if t:
+            treffer.setdefault(t[0], []).append(t[1])
+    return web.json_response({"gefunden": treffer})
 
 
 async def seite(_):
