@@ -454,7 +454,7 @@ async def beobachten():
         except Exception as e:
             fehler += 1
             log("Beobachtung: " + kurz(e))
-            pause = 180 if fehler < 3 else 900
+            pause = 20 if fehler == 1 else 180 if fehler < 3 else 900
             if fehler >= 3:
                 mqtt.erreichbar(False)
         if wartend:
