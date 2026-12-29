@@ -18,6 +18,14 @@ diesem Druck (Platte frei und sauber, Material geladen, „Receive Job“ an). D
 `GET /status` zeigt die Druckerübersicht.
 
 ## Status und Kamera in Home Assistant
-Die App liest beim Drucken alle 3 Minuten, sonst alle 15 Minuten Status und Kamerabild und meldet beides per MQTT
+Die App liest beim Drucken alle 3 Minuten, sonst einmal pro Stunde Status und Kamerabild und meldet beides per MQTT
 (Gerät „3D-Drucker“). Der Knopf „Live-Bild“ überträgt 5 Minuten lang laufend Bilder. Die Fertigzeit kommt aus den
 M73-Zeilen der Druckdatei; fehlt sie, trägt `POST /dauer` (`name`, `dauer_min`) die Druckdauer nach.
+
+## Überwachung
+- **Messwerte** (waechter.py): meldet einmal je Druck fertig, fehler, abbruch, pause, stillstand (60 Min.), kalt, bett,
+  offline auf `raise3d_bruecke/ereignis`. Die Automation „3D-Druck: Meldungen“ schickt daraus die Handy-Meldung.
+- **Sichtprüfung**: `camera.3d_drucker_bildserie` zeigt Beginn, vor 2 Std., vor 1 Std. und jetzt. Die geplante
+  Claude-Aufgabe „3D-Druck ansehen“ beurteilt sie stündlich und trägt das Ergebnis über `POST /pruefung`
+  (`urteil`: gut, unklar, fehlgeschlagen; `text`) ein. Sie schaltet sich nach dem Druck selbst ab und muss nach jedem
+  Druckstart wieder eingeschaltet werden. Beides hält den Druck nie selbst an.

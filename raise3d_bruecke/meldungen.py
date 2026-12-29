@@ -21,6 +21,9 @@ SENSOREN = [  # Schlüssel, Name, Einheit, Icon, Geräteklasse, Statistik
     ("bett_soll", "Bett Soll", "°C", None, "temperature", False),
     ("filament_l", "Filament links", "g", "mdi:weight-gram", None, False),
     ("filament_r", "Filament rechts", "g", "mdi:weight-gram", None, False),
+    ("pruefung", "Sichtprüfung", None, "mdi:eye-check", None, False),
+    ("pruefung_text", "Sichtprüfung Befund", None, "mdi:eye-check", None, False),
+    ("pruefung_um", "Sichtprüfung um", None, "mdi:eye-check", "timestamp", False),
     ("stand", "Zuletzt gelesen", None, "mdi:clock-check-outline", "timestamp", False),
     ("bild_stand", "Kamerabild von", None, "mdi:camera-timer", "timestamp", False),
 ]
@@ -35,8 +38,8 @@ def zugang():
         return json.load(a)["data"]
 
 
-def jetzt():
-    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+def jetzt(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t))
 
 
 class Meldungen:
@@ -72,6 +75,9 @@ class Meldungen:
         c.publish(f"homeassistant/camera/{T}/kamera/config", json.dumps({
             **gemeinsam, "name": "Kamera", "unique_id": T + "_kamera", "topic": T + "/kamera",
             "default_entity_id": "camera.3d_drucker_kamera"}), retain=True)
+        c.publish(f"homeassistant/camera/{T}/serie/config", json.dumps({
+            **gemeinsam, "name": "Bildserie", "unique_id": T + "_serie", "topic": T + "/serie",
+            "default_entity_id": "camera.3d_drucker_bildserie"}), retain=True)
         c.publish(f"homeassistant/button/{T}/live/config", json.dumps({
             **gemeinsam, "name": "Live-Bild", "unique_id": T + "_live", "icon": "mdi:video",
             "default_entity_id": "button.3d_drucker_live_bild",
@@ -85,13 +91,22 @@ class Meldungen:
         self.c.publish(T + "/werte", json.dumps(self.werte), retain=True)
         self.erreichbar(True)
 
-    def status(self, w):
-        self.werte = {**w, "stand": jetzt(), "bild_stand": self.werte.get("bild_stand")}
+    def ereignis(self, art, druck, text):
+        """Wird von der Automation „3D-Druck: Meldungen“ in Home Assistant abgeholt."""
+        self.log(f"Meldung {art}: {druck} – {text}")
+        self.c.publish(T + "/ereignis", json.dumps({"art": art, "druck": druck, "text": text}), qos=1)
+
+    def status(self, w, druck=None):
+        p = (druck or {}).get("pruefung") or {}
+        self.werte = {**w, "pruefung": p.get("urteil"), "pruefung_text": p.get("text"),
+                      "pruefung_um": jetzt(p["um"]) if p else None, "stand": jetzt(), "bild_stand": self.werte.get("bild_stand")}
         self._senden()
 
-    def bild(self, jpeg):
+    def bild(self, jpeg, serie=None):
         self.c.publish(T + "/kamera", jpeg, retain=True)
         if time.monotonic() - self.bild_zuletzt > 30:  # im Live-Betrieb nicht jede Sekunde melden
             self.bild_zuletzt = time.monotonic()
+            if serie:
+                self.c.publish(T + "/serie", serie, retain=True)
             self.werte["bild_stand"] = jetzt()
             self._senden()

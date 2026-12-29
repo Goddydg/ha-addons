@@ -5,7 +5,7 @@ RaiseCloud des Besitzers hoch – mit einem eigenen Browser, so wie man es von H
 Ein Druck startet nur über POST /starten mit ausdrücklicher Bestätigung und nur für Dateien,
 die über diese Brücke kamen und geprüft wurden. Löschen, Umbenennen und Druckerwerte: nicht enthalten.
 """
-import asyncio, base64, hashlib, html, json, lzma, os, re, shutil, tempfile, time
+import asyncio, base64, hashlib, html, json, lzma, os, re, shutil, tempfile, threading, time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-import meldungen
+import meldungen, waechter
 from playwright.async_api import Error as BrowserFehler, async_playwright
 
 OPTIONEN = os.environ.get("OPTIONEN", "/data/options.json")
@@ -40,6 +40,8 @@ auftrag = {"zustand": "leer"}
 aufgaben = []  # Verweis halten, damit die laufende Aufgabe nicht verschwindet
 sperre = asyncio.Lock()
 browsersperre = asyncio.Lock()
+wache = None  # Wächter über den laufenden Druck
+bald_bis = 0.0  # nach einem Druckstart erst einmal eng nachsehen
 wartend = 0  # Aufträge, für die die Beobachtung den Browser freimachen soll
 live_bis = 0.0  # bis wann das Kamerabild laufend übertragen wird
 weckruf = asyncio.Event()
@@ -201,7 +203,9 @@ async def druck_starten(seite, name, drucker, probe):
     await knopf.click()
     await seite.wait_for_timeout(6000)
     meldung = " ".join((await seite.locator("body").inner_text()).split())
-    return {"geklickt": True, "drucker": text, "meldung": meldung[:1500]}
+    return {"geklickt": True,
+            "hinweis": "Jetzt die geplante Aufgabe „3D-Druck ansehen“ einschalten (stündliche Sichtprüfung).",
+             "drucker": text, "meldung": meldung[:1500]}
 
 
 ZUSTAENDE = {
@@ -210,7 +214,7 @@ ZUSTAENDE = {
     "Pausing": "Pausiert", "Resuming": "Druckt", "Preparing": "Bereitet vor",
     "Heating": "Heizt auf", "Downloading": "Lädt Datei", "Busy": "Beschäftigt", "Tuning": "Druckt",
     "Stopping": "Stoppt", "Canceled": "Abgebrochen", "Error": "Fehler", "Offline": "Offline"}
-AKTIV = {"Druckt", "Pausiert", "Bereitet vor", "Heizt auf", "Lädt Datei", "Stoppt", "Beschäftigt"}
+AKTIV = waechter.AKTIV
 
 
 def auswerten(text, drucker):
@@ -314,6 +318,16 @@ async def kamerabild(seite):
     return base64.b64decode(d.split(",", 1)[1])
 
 
+LAMPE_JS = """() => {
+  const k = [...document.querySelectorAll('button')].filter(
+    b => [...b.attributes].some(a => /led lamp/i.test(a.value)));
+  if (k.length !== 1) return {anzahl: k.length};
+  const e = [k[0], ...k[0].querySelectorAll('*')];
+  return {anzahl: 1, html: k[0].outerHTML.slice(0, 600),
+          bilder: e.map(x => getComputedStyle(x).backgroundImage + ' ' + (x.src || '')).join(' | ').slice(0, 600)};
+}"""
+
+
 async def druckerseite(seite, drucker):
     await seite.goto(CLOUD + "/#/printer/printerList")
     await seite.get_by_text(drucker, exact=True).filter(visible=True).first.click()
@@ -336,7 +350,8 @@ async def rundgang(mqtt):
     async with raisecloud(vorrang=False) as seite:
         await druckerseite(seite, drucker)
         w = await lesen(seite, drucker)
-        mqtt.status(w)
+        wache.werte(w)
+        mqtt.status(w, wache.d)
         ende = time.monotonic() + (90 if w["status"] != "Offline" else 0)
         naechster = time.monotonic() + 20
         while not wartend:
@@ -345,20 +360,21 @@ async def rundgang(mqtt):
                 break
             bild = await kamerabild(seite)
             if bild:
-                mqtt.bild(bild)
+                mqtt.bild(bild, await asyncio.to_thread(wache.bild, bild))
                 if not live:
                     break
             if time.monotonic() > naechster:
                 w = await lesen(seite, drucker)
-                mqtt.status(w)
+                wache.werte(w)
+                mqtt.status(w, wache.d)
                 naechster = time.monotonic() + 20
             await seite.wait_for_timeout(2000)
         return w["status"] in AKTIV
 
 
 async def beobachten():
-    """Dauerhaft: beim Drucken alle 3 Minuten nachsehen, sonst alle 15. Nur lesend."""
-    global live_bis
+    """Dauerhaft: beim Drucken alle 3 Minuten nachsehen, sonst nur stündlich. Nur lesend."""
+    global wache
     schleife = asyncio.get_running_loop()
 
     def live():
@@ -366,14 +382,15 @@ async def beobachten():
         live_bis = time.time() + 300
         schleife.call_soon_threadsafe(weckruf.set)
     mqtt = await asyncio.to_thread(meldungen.Meldungen, live, log)
+    wache = waechter.Waechter(os.path.dirname(MERKER), mqtt.ereignis)
     fehler = 0
     while True:
-        pause = 900
+        pause = 3600
         weckruf.clear()
         try:
             aktiv = await rundgang(mqtt)
             fehler = 0
-            pause = 180 if aktiv else 900
+            pause = 180 if aktiv or time.time() < bald_bis else 3600
         except Exception as e:
             fehler += 1
             log("Beobachtung: " + kurz(e))
@@ -465,11 +482,15 @@ async def ausfuehren(a, schluessel):
 
 
 async def starten_ausfuehren(a, probe):
+    global bald_bis
     try:
         async with raisecloud() as seite:
             a["ergebnis"] = await druck_starten(
                 seite, a["name"], optionen().get("drucker") or "Raise3D Pro3", probe)
         a["zustand"] = "fertig"
+        if not probe:
+            bald_bis = time.time() + 1800
+            weckruf.set()
     except (Fehler, BrowserFehler, OSError, ValueError) as e:
         a["zustand"], a["fehler"] = "fehler", kurz(e)
     except Exception as e:
@@ -530,9 +551,24 @@ async def status(_):
             text = " ".join((await seite.locator("body").inner_text()).split())
             w = auswerten(text, drucker)
             fertigstellung(w, datetime.now(ZONE))
-            return web.json_response({"werte": w, "text": text[:2500]})
+            return web.json_response({"werte": w, "lampe": await seite.evaluate(LAMPE_JS), "text": text[:2500]})
     except (Fehler, BrowserFehler, OSError, ValueError) as e:
         return web.json_response({"fehler": kurz(e)}, status=502)
+
+
+async def pruefung(req):
+    """Ergebnis der Sichtprüfung: {"urteil": "gut"|"unklar"|"fehlgeschlagen", "text"}.
+    Bei „fehlgeschlagen“ geht einmal je Druck eine Meldung raus. Hält nichts an."""
+    try:
+        b = await req.json()
+        urteil, text = b["urteil"], " ".join(str(b["text"]).split())[:200]
+        assert urteil in ("gut", "unklar", "fehlgeschlagen") and text
+    except Exception:
+        return web.json_response({"fehler": "urteil oder text ungültig"}, status=400)
+    if not wache or not wache.pruefung(urteil, text):
+        return web.json_response({"fehler": "Es läuft gerade kein Druck"}, status=409)
+    weckruf.set()
+    return web.json_response({"eingetragen": urteil})
 
 
 async def dauer(req):
@@ -572,6 +608,10 @@ async def nur_ha(req, handler):
 async def beobachter(_):
     aufgabe = asyncio.create_task(beobachten())
     yield
+    # Ein laufender Browser darf das Beenden der App nicht aufhalten
+    wecker = threading.Timer(6, os._exit, (0,))
+    wecker.daemon = True
+    wecker.start()
     aufgabe.cancel()
 
 
@@ -579,7 +619,7 @@ def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
-                  web.post("/dauer", dauer)])
+                  web.post("/dauer", dauer), web.post("/pruefung", pruefung)])
     a.cleanup_ctx.append(beobachter)
     return a
 
