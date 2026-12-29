@@ -311,6 +311,50 @@ BILD_JS = """async () => {
 }"""
 
 
+class Fotostrom:
+    """Greift jedes Foto ab, das die Seite von der RaiseCloud lädt, und merkt sich den Takt."""
+    zeiten = []  # Ankunft neuer Fotos, für GET /bildtakt
+    ersatz = []  # Bilder über das Auffangnetz
+    abrufe = []  # alle Abrufe der Seite, auch mit unverändertem Foto
+
+    def __init__(self, seite):
+        self.neu, self.letztes, self.da = None, None, asyncio.Event()
+        seite.on("response", lambda a: asyncio.ensure_future(self._antwort(a)))
+
+    async def _antwort(self, a):
+        if a.status != 200 or not re.search(r"/printer/\d+\.jpg(\?|$)", a.url):
+            return
+        try:
+            b = await a.body()
+        except BrowserFehler:
+            return
+        if not b.startswith(b"\xff\xd8"):
+            return
+        self.abrufe[:] = self.abrufe[-199:] + [time.time()]
+        if b != self.letztes:
+            self.letztes = self.neu = b
+            self.zeiten[:] = self.zeiten[-199:] + [time.time()]
+            self.da.set()
+
+    async def warten(self, sekunden):
+        """Nächstes neues Foto oder None."""
+        try:
+            await asyncio.wait_for(self.da.wait(), sekunden)
+        except asyncio.TimeoutError:
+            return None
+        self.da.clear()
+        b, self.neu = self.neu, None
+        return b
+
+    def von_seite(self, b):
+        """Auffangnetz: Bild aus der Seite, falls kein Abruf erkannt wurde. Nur neue Bilder."""
+        if not b or b == self.letztes:
+            return None
+        self.letztes = b
+        self.ersatz[:] = self.ersatz[-199:] + [time.time()]
+        return b
+
+
 async def kamerabild(seite):
     d = await seite.evaluate(BILD_JS)
     if not d:
@@ -388,8 +432,10 @@ async def rundgang(mqtt):
     global licht_wunsch, foto_wunsch
     drucker = optionen().get("drucker") or "Raise3D Pro3"
     async with raisecloud(vorrang=False) as seite:
+        strom = Fotostrom(seite)
         await druckerseite(seite, drucker)
-        w, ende, naechster, zuletzt = None, time.monotonic() + 90, 0, None
+        w, ende, naechster, serie_um = None, time.monotonic() + 90, 0, -99.0
+        foto_um = time.monotonic()
         while True:
             if licht_wunsch:
                 soll = licht_wunsch
@@ -413,18 +459,18 @@ async def rundgang(mqtt):
             if wartend or not live and (time.monotonic() > ende or w["status"] == "Offline"
                                         or w["licht"] == "aus"):
                 break  # im Dunkeln bleibt das letzte helle Bild stehen
-            bild = await kamerabild(seite)
-            if bild and bild == zuletzt:
-                bild = None  # die RaiseCloud hat noch kein neues Foto
-            elif bild:
-                zuletzt = bild
+            bild = await strom.warten(0.5)
+            if bild:
+                foto_um = time.monotonic()
+            elif time.monotonic() - foto_um > 5:
+                bild = strom.von_seite(await kamerabild(seite))
             if bild and (live or waechter.hell(bild)):
-                mqtt.bild(bild, await asyncio.to_thread(wache.bild, bild) if waechter.hell(bild) else None)
+                serie = None
+                if time.monotonic() - serie_um > 60 and waechter.hell(bild):
+                    serie_um = time.monotonic()
+                    serie = await asyncio.to_thread(wache.bild, bild)
+                mqtt.bild(bild, serie)
                 if not live:
-                    break
-            for _ in range(1 if live else 4):
-                await seite.wait_for_timeout(500)
-                if licht_wunsch:
                     break
         return w["status"] in AKTIV
 
@@ -620,6 +666,15 @@ async def status(_):
         return web.json_response({"fehler": kurz(e)}, status=502)
 
 
+async def bildtakt(_):
+    """Wie schnell die RaiseCloud neue Fotos liefert (Sekunden zwischen den letzten Fotos)."""
+    def abstand(z):
+        return [round(b - a, 1) for a, b in zip(z, z[1:])][-40:]
+    return web.json_response({"neue_fotos": abstand(Fotostrom.zeiten), "abrufe": abstand(Fotostrom.abrufe),
+                              "ersatz": abstand(Fotostrom.ersatz),
+                              "live_noch": max(0, round(live_bis - time.time()))})
+
+
 async def foto(_):
     """Frisches Foto für die Sichtprüfung anfordern (nach etwa 1 Minute in der Bildserie)."""
     global foto_wunsch
@@ -694,7 +749,7 @@ def app():
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
                   web.post("/dauer", dauer), web.post("/pruefung", pruefung),
-                  web.post("/foto", foto)])
+                  web.post("/foto", foto), web.get("/bildtakt", bildtakt)])
     a.cleanup_ctx.append(beobachter)
     return a
 
