@@ -6,12 +6,15 @@ Ein Druck startet nur über POST /starten mit ausdrücklicher Bestätigung und n
 die über diese Brücke kamen und geprüft wurden. Löschen, Umbenennen und Druckerwerte: nicht enthalten.
 """
 import asyncio, base64, hashlib, html, json, lzma, os, re, shutil, tempfile, time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import meldungen
 from playwright.async_api import Error as BrowserFehler, async_playwright
 
 OPTIONEN = os.environ.get("OPTIONEN", "/data/options.json")
@@ -37,6 +40,10 @@ auftrag = {"zustand": "leer"}
 aufgaben = []  # Verweis halten, damit die laufende Aufgabe nicht verschwindet
 sperre = asyncio.Lock()
 browsersperre = asyncio.Lock()
+wartend = 0  # Aufträge, für die die Beobachtung den Browser freimachen soll
+live_bis = 0.0  # bis wann das Kamerabild laufend übertragen wird
+weckruf = asyncio.Event()
+ZONE = ZoneInfo("Europe/Berlin")
 abgelehnt = None  # Zugangsdaten, die die RaiseCloud nicht angenommen hat
 
 
@@ -54,9 +61,24 @@ def log(text):
 
 
 @asynccontextmanager
-async def raisecloud():
+async def raisecloud(vorrang=True):
     """Browser öffnen, bei Bedarf anmelden, auf der Dateiliste landen."""
-    async with browsersperre, async_playwright() as pw:
+    global wartend
+    wartend += vorrang
+    try:
+        await browsersperre.acquire()
+    finally:
+        wartend -= vorrang
+    try:
+        async with browser() as seite:
+            yield seite
+    finally:
+        browsersperre.release()
+
+
+@asynccontextmanager
+async def browser():
+    async with async_playwright() as pw:
         for n in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
             try:
                 os.unlink(os.path.join(PROFIL, n))
@@ -64,6 +86,7 @@ async def raisecloud():
                 pass
         ctx = await pw.chromium.launch_persistent_context(
             PROFIL, executable_path=CHROMIUM, headless=True, locale="en-US",
+            timezone_id="Europe/Berlin",
             viewport={"width": 1400, "height": 1000},
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
         try:
@@ -181,6 +204,190 @@ async def druck_starten(seite, name, drucker, probe):
     return {"geklickt": True, "drucker": text, "meldung": meldung[:1500]}
 
 
+ZUSTAENDE = {
+    "Printing": "Druckt", "Standby": "Bereit", "Idle": "Bereit", "Done": "Fertig",
+    "Completed": "Fertig", "Pending Pickup": "Fertig", "Paused": "Pausiert",
+    "Pausing": "Pausiert", "Resuming": "Druckt", "Preparing": "Bereitet vor",
+    "Heating": "Heizt auf", "Downloading": "Lädt Datei", "Busy": "Beschäftigt", "Tuning": "Druckt",
+    "Stopping": "Stoppt", "Canceled": "Abgebrochen", "Error": "Fehler", "Offline": "Offline"}
+AKTIV = {"Druckt", "Pausiert", "Bereitet vor", "Heizt auf", "Lädt Datei", "Stoppt", "Beschäftigt"}
+
+
+def auswerten(text, drucker):
+    """Werte aus dem Text der Druckerseite lesen. Fehlendes bleibt None."""
+    text = " ".join(text.split())
+    w = dict.fromkeys(("fortschritt", "datei", "hoehe", "hoehe_gesamt", "rest_min", "fertig_um",
+                       "duese_l", "duese_l_soll", "duese_r", "duese_r_soll", "bett", "bett_soll",
+                       "filament_l", "filament_r", "beginn"))
+    m = re.search(r"\b(" + "|".join(ZUSTAENDE) + r")\s+\S+\s+" + re.escape(drucker), text)
+    w["status"] = ZUSTAENDE[m[1]] if m else None
+    m = re.search(r"Temperature\D*?" + r"\D+?".join([r"(\d+)"] * 6), text)
+    if m:
+        for k, v in zip(("duese_l", "duese_l_soll", "duese_r", "duese_r_soll", "bett", "bett_soll"),
+                        m.groups()):
+            w[k] = int(v)
+    f = re.findall(r"([\d,]+)\s*g\s*/\s*[\d,]+\s*g", text)
+    if len(f) >= 2:
+        w["filament_l"], w["filament_r"] = (int(x.replace(",", "")) for x in f[:2])
+    if w["status"] in AKTIV:
+        if m := re.search(r"(\d+(?:\.\d+)?)\s*%", text):
+            w["fortschritt"] = float(m[1])
+        if m := re.search(r"Height:\s*([\d.]+)\s*/\s*([\d.]+)", text):
+            w["hoehe"], w["hoehe_gesamt"] = float(m[1]), float(m[2])
+        if m := re.search(r"%\s*\S?\s*(?:(\d+)\s*d\w*\s*)?(?:(\d+)\s*h\s*)?(\d+)\s*m\b", text):
+            w["rest_min"] = int(m[1] or 0) * 1440 + int(m[2] or 0) * 60 + int(m[3])
+        if m := re.search(r"Current Job.*?(\d{4}-\d\d-\d\d \d\d:\d\d)", text):
+            w["beginn"] = m[1]
+        if m := (re.search(r"ETC:.*?\d\d:\d\d\s+(\S.*?\.gcode)", text)
+                 or re.search(r"Current Job.*?\d\d:\d\d\s+(\S.*?\.gcode)", text)):
+            w["datei"] = m[1]
+    return w
+
+
+def fertigstellung(w, jetzt):
+    """Fertigzeit aus der Druckdatei, denn die Restzeit der RaiseCloud stimmt bei fremden Dateien nicht."""
+    if w["status"] not in AKTIV:
+        return
+    m = gemerkt().get(w["datei"] or "") or {}
+    tafel = m.get("tafel")
+    if tafel and w["fortschritt"]:
+        w["rest_min"] = tafel[min(int(w["fortschritt"]), len(tafel) - 1)]
+        w["quelle"] = "Druckdatei"
+    elif m.get("dauer_min") and w["beginn"]:
+        ende = datetime.strptime(w["beginn"], "%Y-%m-%d %H:%M").replace(tzinfo=ZONE) + timedelta(
+            minutes=m["dauer_min"])
+        w["rest_min"] = max(0, round((ende - jetzt).total_seconds() / 60))
+        w["quelle"] = "Druckdatei"
+    else:
+        w["quelle"] = "RaiseCloud"
+    if w["rest_min"] is not None:
+        w["fertig_um"] = (jetzt + timedelta(minutes=w["rest_min"])).replace(
+            second=0, microsecond=0).isoformat()
+
+
+def zeittafel(gcode):
+    """Restminuten je Prozent der Dateigröße aus den M73-Zeilen, dazu die Gesamtdauer."""
+    punkte = [(m.start(), int(m[1])) for m in re.finditer(rb"(?m)^M73 P\d+ R(\d+)", gcode)]
+    if not punkte:
+        return None, None
+    tafel, i = [], 0
+    for p in range(101):
+        while i + 1 < len(punkte) and punkte[i + 1][0] <= len(gcode) * p / 100:
+            i += 1
+        tafel.append(punkte[i][1])
+    return tafel, max(r for _, r in punkte)
+
+
+BILD_JS = """async () => {
+  const titel = [...document.querySelectorAll('*')].filter(
+    e => !e.children.length ? e.textContent.includes('Photo live')
+       : [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.includes('Photo live')))[0];
+  if (!titel) return null;
+  let k = titel;
+  for (let i = 0; i < 4 && k.parentElement; i++) {
+    k = k.parentElement;
+    const b = [...k.querySelectorAll('img')].filter(
+      x => x.title !== 'Time-Lapse' && x.alt !== 'Time-Lapse' && x.offsetWidth > 100);
+    if (!b.length) continue;
+    if (b.length > 1 || b[0].naturalWidth < 300) return null;   // noch „Connecting“
+    const c = document.createElement('canvas');
+    c.width = b[0].naturalWidth; c.height = b[0].naturalHeight;
+    c.getContext('2d').drawImage(b[0], 0, 0);
+    try { return c.toDataURL('image/jpeg', 0.85); }
+    catch (e) {
+      try {
+        const o = await (await fetch(b[0].src)).blob();
+        return await new Promise(f => { const l = new FileReader(); l.onload = () => f(l.result); l.readAsDataURL(o); });
+      } catch (e2) { b[0].setAttribute('data-bruecke', '1'); return 'foto'; }
+    }
+  }
+  return null;
+}"""
+
+
+async def kamerabild(seite):
+    d = await seite.evaluate(BILD_JS)
+    if not d:
+        return None
+    if d == "foto":
+        return await seite.locator("img[data-bruecke]").first.screenshot(type="jpeg", quality=85)
+    return base64.b64decode(d.split(",", 1)[1])
+
+
+async def druckerseite(seite, drucker):
+    await seite.goto(CLOUD + "/#/printer/printerList")
+    await seite.get_by_text(drucker, exact=True).filter(visible=True).first.click()
+    await seite.wait_for_url(re.compile(r"printerDetail"))
+    await seite.get_by_text("Printer Info").first.wait_for()
+    await seite.wait_for_timeout(3000)
+
+
+async def lesen(seite, drucker):
+    w = auswerten(await seite.locator("body").inner_text(), drucker)
+    if w["status"] is None:
+        raise Fehler("Druckerstatus auf der Seite nicht gefunden")
+    fertigstellung(w, datetime.now(ZONE))
+    return w
+
+
+async def rundgang(mqtt):
+    """Einmal nachsehen: Status sofort melden, dann aufs Kamerabild warten. Gibt aktiv zurück."""
+    drucker = optionen().get("drucker") or "Raise3D Pro3"
+    async with raisecloud(vorrang=False) as seite:
+        await druckerseite(seite, drucker)
+        w = await lesen(seite, drucker)
+        mqtt.status(w)
+        ende = time.monotonic() + (90 if w["status"] != "Offline" else 0)
+        naechster = time.monotonic() + 20
+        while not wartend:
+            live = time.time() < live_bis
+            if not live and time.monotonic() > ende:
+                break
+            bild = await kamerabild(seite)
+            if bild:
+                mqtt.bild(bild)
+                if not live:
+                    break
+            if time.monotonic() > naechster:
+                w = await lesen(seite, drucker)
+                mqtt.status(w)
+                naechster = time.monotonic() + 20
+            await seite.wait_for_timeout(2000)
+        return w["status"] in AKTIV
+
+
+async def beobachten():
+    """Dauerhaft: beim Drucken alle 3 Minuten nachsehen, sonst alle 15. Nur lesend."""
+    global live_bis
+    schleife = asyncio.get_running_loop()
+
+    def live():
+        global live_bis
+        live_bis = time.time() + 300
+        schleife.call_soon_threadsafe(weckruf.set)
+    mqtt = await asyncio.to_thread(meldungen.Meldungen, live, log)
+    fehler = 0
+    while True:
+        pause = 900
+        weckruf.clear()
+        try:
+            aktiv = await rundgang(mqtt)
+            fehler = 0
+            pause = 180 if aktiv else 900
+        except Exception as e:
+            fehler += 1
+            log("Beobachtung: " + kurz(e))
+            pause = 180 if fehler < 3 else 900
+            if fehler >= 3:
+                mqtt.erreichbar(False)
+        if wartend:
+            pause = 60
+        try:
+            await asyncio.wait_for(weckruf.wait(), pause)
+        except asyncio.TimeoutError:
+            pass
+
+
 def kurz(e):
     return (str(e) or type(e).__name__).splitlines()[0][:300]
 
@@ -211,7 +418,7 @@ def gemerkt():
 
 def merken(a):
     alle = gemerkt()
-    alle[a["name"]] = {"bytes": a["bytes"], "sha256": a["sha256"]}
+    alle[a["name"]] = {k: a[k] for k in ("bytes", "sha256", "dauer_min", "tafel") if a.get(k)}
     with open(MERKER + ".neu", "w", encoding="utf-8") as f:
         json.dump(alle, f)
     os.replace(MERKER + ".neu", MERKER)
@@ -237,6 +444,7 @@ async def ausfuehren(a, schluessel):
         a["zustand"] = "prüfe Datei"
         gcode = await asyncio.to_thread(auspacken, bytes(paket), schluessel, a["name"])
         a["bytes"], a["sha256"] = len(gcode), hashlib.sha256(gcode).hexdigest()
+        tafel, a["dauer_min"] = await asyncio.to_thread(zeittafel, gcode)
         pfad = os.path.join(ordner, a["name"])
         with open(pfad, "wb") as f:
             f.write(gcode)
@@ -244,7 +452,7 @@ async def ausfuehren(a, schluessel):
         a["zustand"] = "lade in die RaiseCloud"
         async with raisecloud() as seite:
             a["in_raisecloud"] = await hochladen(seite, pfad, a["name"])
-        merken(a)
+        merken({**a, "tafel": tafel})
         a["zustand"] = "fertig"
     except (Fehler, BrowserFehler, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
         a["zustand"], a["fehler"] = "fehler", kurz(e)
@@ -312,17 +520,35 @@ async def stand(_):
 
 
 async def status(_):
-    """Druckerübersicht der RaiseCloud als Text."""
+    """Aktueller Druckerstatus, frisch gelesen."""
     if auftrag["zustand"] not in ("leer", "fertig", "fehler"):
         return web.json_response({"fehler": "Es läuft gerade ein Auftrag"}, status=409)
+    drucker = optionen().get("drucker") or "Raise3D Pro3"
     try:
         async with raisecloud() as seite:
-            await seite.goto(CLOUD + "/#/printer/printerList")
-            await seite.wait_for_timeout(6000)
-            return web.json_response(
-                {"text": " ".join((await seite.locator("body").inner_text()).split())[:3000]})
+            await druckerseite(seite, drucker)
+            text = " ".join((await seite.locator("body").inner_text()).split())
+            w = auswerten(text, drucker)
+            fertigstellung(w, datetime.now(ZONE))
+            return web.json_response({"werte": w, "text": text[:2500]})
     except (Fehler, BrowserFehler, OSError, ValueError) as e:
         return web.json_response({"fehler": kurz(e)}, status=502)
+
+
+async def dauer(req):
+    """{"name", "dauer_min"}: Druckdauer nachtragen, falls sie beim Übertragen fehlte."""
+    try:
+        b = await req.json()
+        alle, minuten = gemerkt(), int(b["dauer_min"])
+        assert b["name"] in alle and 0 < minuten < 20000
+    except Exception:
+        return web.json_response({"fehler": "name unbekannt oder dauer_min ungültig"}, status=400)
+    alle[b["name"]]["dauer_min"] = minuten
+    with open(MERKER + ".neu", "w", encoding="utf-8") as f:
+        json.dump(alle, f)
+    os.replace(MERKER + ".neu", MERKER)
+    weckruf.set()
+    return web.json_response({"name": b["name"], "dauer_min": minuten})
 
 
 async def uebersicht(_):
@@ -343,10 +569,18 @@ async def nur_ha(req, handler):
     return await handler(req)
 
 
+async def beobachter(_):
+    aufgabe = asyncio.create_task(beobachten())
+    yield
+    aufgabe.cancel()
+
+
 def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
-                  web.post("/senden", senden), web.post("/starten", starten)])
+                  web.post("/senden", senden), web.post("/starten", starten),
+                  web.post("/dauer", dauer)])
+    a.cleanup_ctx.append(beobachter)
     return a
 
 

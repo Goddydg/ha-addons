@@ -16,3 +16,8 @@ Abgelehnt werden Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen un
 diesem Druck (Platte frei und sauber, Material geladen, „Receive Job“ an). Drucker muss auf „Standby“ stehen.
 `probe: true` statt `bestaetigt` geht alles durch, drückt den Startknopf aber nicht. Kein automatischer zweiter Versuch.
 `GET /status` zeigt die Druckerübersicht.
+
+## Status und Kamera in Home Assistant
+Die App liest beim Drucken alle 3 Minuten, sonst alle 15 Minuten Status und Kamerabild und meldet beides per MQTT
+(Gerät „3D-Drucker“). Der Knopf „Live-Bild“ überträgt 5 Minuten lang laufend Bilder. Die Fertigzeit kommt aus den
+M73-Zeilen der Druckdatei; fehlt sie, trägt `POST /dauer` (`name`, `dauer_min`) die Druckdauer nach.
