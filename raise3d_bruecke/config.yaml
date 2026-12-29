@@ -1,7 +1,7 @@
 name: Raise3D-Brücke
-version: "1.1.1"
+version: "2.0.0"
 slug: raise3d_bruecke
-description: Bringt fertige Druckdateien direkt auf den Raise3D-Drucker im Heimnetz (Remote Access API, Port 10800). Startet Drucke nur nach ausdrücklicher Bestätigung und ändert keine Grundwerte.
+description: Lädt geprüfte Druckdateien in die eigene RaiseCloud hoch. Startet Drucke nur nach ausdrücklicher Bestätigung und ändert keine Grundwerte.
 url: https://github.com/Goddydg/ha-addons
 arch:
   - aarch64
@@ -13,10 +13,10 @@ ingress: true
 ingress_port: 8099
 panel_icon: mdi:printer-3d
 options:
-  drucker_ip: ""
-  zugangspasswort: ""
-  zielordner: "Local"
+  raisecloud_email: ""
+  raisecloud_passwort: ""
+  drucker: "Raise3D Pro3"
 schema:
-  drucker_ip: str?
-  zugangspasswort: password?
-  zielordner: str
+  raisecloud_email: str?
+  raisecloud_passwort: password?
+  drucker: str

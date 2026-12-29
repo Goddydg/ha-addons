@@ -1,20 +1,18 @@
 # Raise3D-Brücke
 
-Legt fertige Druckdateien auf dem Raise3D-Drucker ab. Löscht nichts und ändert keine Grundwerte.
+Lädt fertige Druckdateien in die RaiseCloud hoch und startet sie auf Wunsch. Der Drucker muss nur in der
+RaiseCloud online sein, das Netz ist egal. Löscht nichts und ändert keine Grundwerte.
 
-1. Drucker: Setting → More Settings → Developer → Remote Access API einschalten, Zugangspasswort setzen.
-2. App-Einstellungen: `drucker_ip` und `zugangspasswort` eintragen.
+**Einrichten:** In der Konfiguration E-Mail und Passwort der RaiseCloud eintragen, App neu starten.
 
-## Ablauf
-`werkzeug/druckdatei_packen.py` verschlüsselt die Datei mit einem Einmal-Schlüssel. Das Paket kommt auf den
-Branch `druckdateien`, der Schlüssel geht nur über Home Assistant an `POST /senden`. `GET /stand` zeigt den Verlauf.
-Nach der Übertragung kann das Paket vom Branch gelöscht werden.
-
-Weitere Abfragen (nur lesend): `/status`, `/dateien`, `/doku`, `/suchen`.
-
-Abgelehnt wird: laufender Druck, vorhandener Dateiname, Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen.
+## Hochladen
+`werkzeug/druckdatei_packen.py` verschlüsselt die Datei mit einem Einmal-Schlüssel. Das Paket kommt auf den Branch
+`druckdateien`, der Schlüssel geht nur über Home Assistant an `POST /senden`. `GET /stand` zeigt den Verlauf.
+Danach das Paket vom Branch löschen. Jede Datei braucht einen neuen Namen.
+Abgelehnt werden Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen und alles über 200 MB.
 
 ## Druck starten
 `POST /starten` mit `name`, `sha256` (aus `/stand`) und `bestaetigt: true`. Nur nach dem Ja des Besitzers zu genau
-diesem Druck (Platte frei und sauber, Material geladen). Geht nur bei geprüften Dateien und bereitem Drucker.
-Kein automatischer zweiter Versuch. `GET /druck` zeigt den Fortschritt.
+diesem Druck (Platte frei und sauber, Material geladen, „Receive Job“ an). Drucker muss auf „Standby“ stehen.
+`probe: true` statt `bestaetigt` geht alles durch, drückt den Startknopf aber nicht. Kein automatischer zweiter Versuch.
+`GET /status` zeigt die Druckerübersicht.
