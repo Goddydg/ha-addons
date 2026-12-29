@@ -1,7 +1,8 @@
 FROM python:3.13-slim-bookworm
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-liberation \
+ && apt-get install -y --no-install-recommends chromium fonts-liberation libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir "aiohttp==3.*" cryptography "playwright==1.66.*"
+RUN "$(python3 -c "import playwright,os;print(os.path.join(os.path.dirname(playwright.__file__),'driver','node'))")" --version && chromium --version
 COPY bruecke.py /bruecke.py
 CMD ["python3", "-u", "/bruecke.py"]
