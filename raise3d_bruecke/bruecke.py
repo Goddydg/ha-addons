@@ -77,11 +77,15 @@ async def raisecloud():
 
 async def oeffnen(seite):
     global abgelehnt
-    liste, mail = seite.get_by_text("Upload new file"), seite.get_by_placeholder("Email")
+    # Die Seite enthält zusätzlich versteckte Felder, daher nur sichtbare nehmen
+    liste = seite.get_by_text("Upload new file").filter(visible=True)
+    mail = seite.get_by_placeholder("Email").filter(visible=True)
     await seite.goto(CLOUD + "/#/file/fileList", timeout=60000)
     await liste.or_(mail).first.wait_for(timeout=60000)
     await seite.wait_for_timeout(2500)  # die Seite leitet Abgemeldete erst nachträglich um
-    if await mail.is_visible():
+    if await mail.count():
+        if await mail.count() != 1:
+            raise Fehler("Anmeldeseite sieht anders aus als erwartet")
         o = optionen()
         zugang = (o.get("raisecloud_email") or "", o.get("raisecloud_passwort") or "")
         if not all(zugang):
@@ -92,7 +96,7 @@ async def oeffnen(seite):
         if urlsplit(seite.url).netloc != urlsplit(CLOUD).netloc:
             raise Fehler("Anmeldeseite liegt nicht bei der RaiseCloud")
         await mail.fill(zugang[0])
-        feld = seite.get_by_placeholder("Password")
+        feld = seite.get_by_placeholder("Password").filter(visible=True)
         await feld.fill(zugang[1])
         await feld.press("Enter")
         try:
@@ -104,9 +108,9 @@ async def oeffnen(seite):
         await seite.goto(CLOUD + "/#/file/fileList")
         await liste.first.wait_for()
         await seite.wait_for_timeout(2500)
-    spaeter = seite.get_by_text("Update Later", exact=True)
-    if await spaeter.is_visible():
-        await spaeter.click()
+    spaeter = seite.get_by_text("Update Later", exact=True).filter(visible=True)
+    if await spaeter.count():
+        await spaeter.first.click()
 
 
 def zeile(seite, name):
@@ -121,17 +125,17 @@ async def hochladen(seite, pfad, name):
     if await feld.count() != 1:
         raise Fehler("Upload-Feld nicht eindeutig gefunden, Seite hat sich geändert")
     await feld.set_input_files(pfad)
-    fertig = seite.get_by_text("Complete", exact=True)
+    fertig = seite.get_by_text("Complete", exact=True).filter(visible=True)
     ende = time.monotonic() + 1500
     while time.monotonic() < ende:
         await seite.wait_for_timeout(3000)
-        if await fertig.count() == 1 and await fertig.is_visible() and await fertig.is_enabled():
+        if await fertig.count() == 1 and await fertig.is_enabled():
             await fertig.click()
         if await zeile(seite, name).count():
             break
     # Zählt erst, wenn die Datei auch nach neuem Laden der Seite da ist
     await seite.reload()
-    await seite.get_by_text("Upload new file").first.wait_for()
+    await seite.get_by_text("Upload new file").filter(visible=True).first.wait_for()
     try:
         await zeile(seite, name).first.wait_for(timeout=20000)
     except BrowserFehler:
