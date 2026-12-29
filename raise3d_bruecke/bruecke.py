@@ -41,6 +41,8 @@ aufgaben = []  # Verweis halten, damit die laufende Aufgabe nicht verschwindet
 sperre = asyncio.Lock()
 browsersperre = asyncio.Lock()
 wache = None  # Wächter über den laufenden Druck
+licht_wunsch = None  # "an"/"aus", vom Schalter in Home Assistant
+foto_wunsch = False  # die Sichtprüfung möchte ein frisches, beleuchtetes Foto
 bald_bis = 0.0  # nach einem Druckstart erst einmal eng nachsehen
 wartend = 0  # Aufträge, für die die Beobachtung den Browser freimachen soll
 live_bis = 0.0  # bis wann das Kamerabild laufend übertragen wird
@@ -321,11 +323,47 @@ async def kamerabild(seite):
 LAMPE_JS = """() => {
   const k = [...document.querySelectorAll('button')].filter(
     b => [...b.attributes].some(a => /led lamp/i.test(a.value)));
-  if (k.length !== 1) return {anzahl: k.length};
-  const e = [k[0], ...k[0].querySelectorAll('*')];
-  return {anzahl: 1, html: k[0].outerHTML.slice(0, 600),
-          bilder: e.map(x => getComputedStyle(x).backgroundImage + ' ' + (x.src || '')).join(' | ').slice(0, 600)};
+  if (k.length !== 1) return null;
+  const b = [...k[0].querySelectorAll('img')].filter(x => x.offsetWidth > 0);
+  if (b.length !== 1) return null;
+  k[0].setAttribute('data-licht', '1');
+  return /lightoff/i.test(b[0].src) ? 'aus' : /led\\.png/i.test(b[0].src) ? 'an' : null;
 }"""
+
+
+async def licht_schalten(seite, soll):
+    """Licht im Druckraum schalten. Drückt nur, wenn der Zustand sicher bekannt und falsch ist."""
+    ist = await seite.evaluate(LAMPE_JS)
+    if ist is None:
+        raise Fehler("Lichtknopf nicht eindeutig gefunden")
+    if ist == soll:
+        return
+    await seite.locator("button[data-licht]").click()
+    for _ in range(20):
+        await seite.wait_for_timeout(500)
+        if await seite.evaluate(LAMPE_JS) == soll:
+            log(f"Licht im Druckraum: {soll}")
+            return
+    raise Fehler("Licht im Druckraum hat nicht reagiert")
+
+
+async def beleuchtetes_foto(seite, mqtt):
+    """Foto für die Sichtprüfung. War das Licht aus, ist es danach wieder aus."""
+    war = await seite.evaluate(LAMPE_JS)
+    try:
+        if war == "aus":
+            await licht_schalten(seite, "an")
+        ende = time.monotonic() + 90
+        while time.monotonic() < ende:
+            await seite.wait_for_timeout(3000)
+            bild = await kamerabild(seite)
+            if bild and waechter.hell(bild):
+                mqtt.bild(bild, await asyncio.to_thread(wache.bild, bild), sofort=True)
+                return True
+        return False
+    finally:
+        if war == "aus" and licht_wunsch != "an":
+            await licht_schalten(seite, "aus")
 
 
 async def druckerseite(seite, drucker):
@@ -341,34 +379,49 @@ async def lesen(seite, drucker):
     if w["status"] is None:
         raise Fehler("Druckerstatus auf der Seite nicht gefunden")
     fertigstellung(w, datetime.now(ZONE))
+    w["licht"] = await seite.evaluate(LAMPE_JS)
     return w
 
 
 async def rundgang(mqtt):
     """Einmal nachsehen: Status sofort melden, dann aufs Kamerabild warten. Gibt aktiv zurück."""
+    global licht_wunsch, foto_wunsch
     drucker = optionen().get("drucker") or "Raise3D Pro3"
     async with raisecloud(vorrang=False) as seite:
         await druckerseite(seite, drucker)
-        w = await lesen(seite, drucker)
-        wache.werte(w)
-        mqtt.status(w, wache.d)
-        ende = time.monotonic() + (90 if w["status"] != "Offline" else 0)
-        naechster = time.monotonic() + 20
-        while not wartend:
-            live = time.time() < live_bis
-            if not live and time.monotonic() > ende:
-                break
-            bild = await kamerabild(seite)
-            if bild:
-                mqtt.bild(bild, await asyncio.to_thread(wache.bild, bild))
-                if not live:
-                    break
-            if time.monotonic() > naechster:
+        w, ende, naechster = None, time.monotonic() + 90, 0
+        while True:
+            if licht_wunsch:
+                soll = licht_wunsch
+                try:
+                    await licht_schalten(seite, soll)
+                finally:
+                    if licht_wunsch == soll:
+                        licht_wunsch = None
+                    naechster = 0
+            if time.monotonic() >= naechster:
                 w = await lesen(seite, drucker)
                 wache.werte(w)
                 mqtt.status(w, wache.d)
                 naechster = time.monotonic() + 20
-            await seite.wait_for_timeout(2000)
+            if foto_wunsch:
+                foto_wunsch = False
+                if w["status"] in AKTIV and await beleuchtetes_foto(seite, mqtt):
+                    ende, naechster = 0, 0
+                    continue
+            live = time.time() < live_bis
+            if wartend or not live and (time.monotonic() > ende or w["status"] == "Offline"
+                                        or w["licht"] == "aus"):
+                break  # im Dunkeln bleibt das letzte helle Bild stehen
+            bild = await kamerabild(seite)
+            if bild and (live or waechter.hell(bild)):
+                mqtt.bild(bild, await asyncio.to_thread(wache.bild, bild) if waechter.hell(bild) else None)
+                if not live:
+                    break
+            for _ in range(4):
+                await seite.wait_for_timeout(500)
+                if licht_wunsch:
+                    break
         return w["status"] in AKTIV
 
 
@@ -381,11 +434,18 @@ async def beobachten():
         global live_bis
         live_bis = time.time() + 300
         schleife.call_soon_threadsafe(weckruf.set)
-    mqtt = await asyncio.to_thread(meldungen.Meldungen, live, log)
+
+    def licht(soll):
+        global licht_wunsch
+        licht_wunsch = soll
+        schleife.call_soon_threadsafe(weckruf.set)
+    mqtt = await asyncio.to_thread(meldungen.Meldungen, live, licht, log)
     wache = waechter.Waechter(os.path.dirname(MERKER), mqtt.ereignis)
     fehler = 0
     while True:
         pause = 3600
+        if weckruf.is_set() and wartend:
+            await asyncio.sleep(1)
         weckruf.clear()
         try:
             aktiv = await rundgang(mqtt)
@@ -551,9 +611,19 @@ async def status(_):
             text = " ".join((await seite.locator("body").inner_text()).split())
             w = auswerten(text, drucker)
             fertigstellung(w, datetime.now(ZONE))
-            return web.json_response({"werte": w, "lampe": await seite.evaluate(LAMPE_JS), "text": text[:2500]})
+            return web.json_response({"werte": w, "licht": await seite.evaluate(LAMPE_JS), "text": text[:2500]})
     except (Fehler, BrowserFehler, OSError, ValueError) as e:
         return web.json_response({"fehler": kurz(e)}, status=502)
+
+
+async def foto(_):
+    """Frisches Foto für die Sichtprüfung anfordern (nach etwa 1 Minute in der Bildserie)."""
+    global foto_wunsch
+    if not wache or not (wache.d and wache.d["laeuft"]):
+        return web.json_response({"fehler": "Es läuft gerade kein Druck"}, status=409)
+    foto_wunsch = True
+    weckruf.set()
+    return web.json_response({"angefordert": True}, status=202)
 
 
 async def pruefung(req):
@@ -619,7 +689,8 @@ def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
-                  web.post("/dauer", dauer), web.post("/pruefung", pruefung)])
+                  web.post("/dauer", dauer), web.post("/pruefung", pruefung),
+                  web.post("/foto", foto)])
     a.cleanup_ctx.append(beobachter)
     return a
 

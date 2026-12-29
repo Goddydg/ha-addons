@@ -2,13 +2,21 @@
 sammelt eine Bildserie für die Sichtprüfung und meldet jedes Problem nur einmal je Druck."""
 import io, json, os, time
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageStat
 
 AKTIV = {"Druckt", "Pausiert", "Bereitet vor", "Heizt auf", "Lädt Datei", "Stoppt", "Beschäftigt"}
 STILLSTAND = 60 * 60
 OFFLINE = 9 * 60
 KALT = 5 * 60
 BILDABSTAND = 14 * 60
+
+
+def hell(jpeg):
+    """Ohne Licht ist das Kamerabild fast schwarz und für die Beurteilung wertlos."""
+    try:
+        return ImageStat.Stat(Image.open(io.BytesIO(jpeg)).convert("L")).mean[0] > 25
+    except OSError:
+        return False
 
 
 class Waechter:

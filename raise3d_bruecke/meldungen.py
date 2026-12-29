@@ -43,9 +43,9 @@ def jetzt(t=None):
 
 
 class Meldungen:
-    def __init__(self, live, log):
+    def __init__(self, live, licht, log):
         z = zugang()
-        self.live, self.log = live, log
+        self.live, self.licht, self.log = live, licht, log
         self.werte = {}
         self.bild_zuletzt = -99.0
         self.c = paho.Client(paho.CallbackAPIVersion.VERSION2, client_id=T)
@@ -53,9 +53,17 @@ class Meldungen:
             self.c.username_pw_set(z["username"], z["password"])
         self.c.will_set(T + "/verfuegbar", "offline", retain=True)
         self.c.on_connect = self._verbunden
-        self.c.on_message = lambda *_: self.live()
+        self.c.on_message = self._befehl
         self.c.connect_async(z["host"], int(z.get("port", 1883)), 60)
         self.c.loop_start()
+
+    def _befehl(self, _c, _u, m):
+        if m.topic == T + "/live/set":
+            self.live()
+        elif m.topic == T + "/licht/set" and m.payload in (b"an", b"aus"):
+            self.werte["licht"] = m.payload.decode()  # sofort anzeigen, gelesen wird danach
+            self._senden()
+            self.licht(m.payload.decode())
 
     def _verbunden(self, c, _u, _f, grund, _e):
         if grund.is_failure:
@@ -82,7 +90,12 @@ class Meldungen:
             **gemeinsam, "name": "Live-Bild", "unique_id": T + "_live", "icon": "mdi:video",
             "default_entity_id": "button.3d_drucker_live_bild",
             "command_topic": T + "/live/set"}), retain=True)
-        c.subscribe(T + "/live/set")
+        c.publish(f"homeassistant/switch/{T}/licht/config", json.dumps({
+            **gemeinsam, "name": "Licht Druckraum", "unique_id": T + "_licht", "icon": "mdi:lightbulb",
+            "default_entity_id": "switch.3d_drucker_licht", "command_topic": T + "/licht/set",
+            "state_topic": T + "/werte", "value_template": "{{ value_json.licht }}",
+            "payload_on": "an", "payload_off": "aus", "state_on": "an", "state_off": "aus"}), retain=True)
+        c.subscribe([(T + "/live/set", 1), (T + "/licht/set", 1)])
 
     def erreichbar(self, ja):
         self.c.publish(T + "/verfuegbar", "online" if ja else "offline", retain=True)
@@ -102,9 +115,9 @@ class Meldungen:
                       "pruefung_um": jetzt(p["um"]) if p else None, "stand": jetzt(), "bild_stand": self.werte.get("bild_stand")}
         self._senden()
 
-    def bild(self, jpeg, serie=None):
+    def bild(self, jpeg, serie=None, sofort=False):
         self.c.publish(T + "/kamera", jpeg, retain=True)
-        if time.monotonic() - self.bild_zuletzt > 30:  # im Live-Betrieb nicht jede Sekunde melden
+        if sofort or time.monotonic() - self.bild_zuletzt > 30:  # im Live-Betrieb nicht jede Sekunde melden
             self.bild_zuletzt = time.monotonic()
             if serie:
                 self.c.publish(T + "/serie", serie, retain=True)

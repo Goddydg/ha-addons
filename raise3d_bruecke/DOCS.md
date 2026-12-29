@@ -29,3 +29,7 @@ M73-Zeilen der Druckdatei; fehlt sie, trägt `POST /dauer` (`name`, `dauer_min`)
   Claude-Aufgabe „3D-Druck ansehen“ beurteilt sie stündlich und trägt das Ergebnis über `POST /pruefung`
   (`urteil`: gut, unklar, fehlgeschlagen; `text`) ein. Sie schaltet sich nach dem Druck selbst ab und muss nach jedem
   Druckstart wieder eingeschaltet werden. Beides hält den Druck nie selbst an.
+
+**Licht im Druckraum:** `switch.3d_drucker_licht`. Bei ausgeschaltetem Licht bleibt das letzte helle Kamerabild stehen.
+`POST /foto` (nur während eines Drucks) macht ein frisches Foto für die Bildserie und schaltet das Licht dafür kurz ein,
+falls es aus war, danach wieder aus.
