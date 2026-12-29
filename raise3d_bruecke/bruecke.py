@@ -616,6 +616,46 @@ async def status(_):
         return web.json_response({"fehler": kurz(e)}, status=502)
 
 
+KAMERA_JS = """() => {
+  const t = [...document.querySelectorAll('*')].find(e => [...e.childNodes].some(
+    n => n.nodeType === 3 && /(photo|video) live/i.test(n.textContent)));
+  if (!t) return null;
+  let k = t;
+  while (k.parentElement && k.querySelectorAll('img,video,canvas,iframe').length < 3) k = k.parentElement;
+  return k.outerHTML.replace(/data:[^"')]{80,}/g, 'data:…').replace(/([?&][^=&"']+=)[^&"']{12,}/g, '$1…').slice(0, 7000);
+}"""
+
+
+async def kamera_untersuchen(req):
+    """Nur zur Fehlersuche: Aufbau des Kamerafelds. ?klick=CSS tippt darin ein Element an."""
+    klick = req.query.get("klick")
+    if klick and not re.fullmatch(r"[A-Za-z0-9 .#\\[\\]=*'_-]{1,80}", klick):
+        return web.json_response({"fehler": "Auswahl ungültig"}, status=400)
+    try:
+        async with raisecloud() as seite:
+            netz = []
+            seite.on("websocket", lambda w: netz.append("ws " + w.url.split("?")[0]))
+            seite.on("response", lambda a: netz.append(
+                f"{a.status} {a.headers.get('content-type', '')} {a.url.split('?')[0]}"))
+            await druckerseite(seite, optionen().get("drucker") or "Raise3D Pro3")
+            await seite.wait_for_timeout(40000)
+            aus = {"vorher": await seite.evaluate(KAMERA_JS)}
+            if klick:
+                netz.clear()
+                feld = seite.locator(":has(> *)").filter(has_text="Photo live").last.locator(
+                    "xpath=ancestor-or-self::*[.//img][1]")
+                ziel = feld.locator(klick)
+                aus["treffer"] = await ziel.count()
+                if aus["treffer"] == 1:
+                    await ziel.click()
+                    await seite.wait_for_timeout(25000)
+                    aus["nachher"] = await seite.evaluate(KAMERA_JS)
+            aus["netz"] = sorted(set(netz))[-60:]
+            return web.json_response(aus)
+    except (Fehler, BrowserFehler, OSError, ValueError) as e:
+        return web.json_response({"fehler": kurz(e)}, status=502)
+
+
 async def foto(_):
     """Frisches Foto für die Sichtprüfung anfordern (nach etwa 1 Minute in der Bildserie)."""
     global foto_wunsch
@@ -690,7 +730,7 @@ def app():
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
                   web.post("/dauer", dauer), web.post("/pruefung", pruefung),
-                  web.post("/foto", foto)])
+                  web.post("/foto", foto), web.get("/kamera", kamera_untersuchen)])
     a.cleanup_ctx.append(beobachter)
     return a
 
