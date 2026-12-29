@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Raise3D-Brücke: holt eine verschlüsselte Druckdatei ab und legt sie auf dem Drucker ab.
 
-Bewusst NICHT enthalten: Druck starten, Achsen, Temperaturen, Löschen, Umbenennen.
+Ein Druck startet nur über POST /starten mit ausdrücklicher Bestätigung und nur für
+Dateien, die über diese Brücke kamen und geprüft wurden.
+Bewusst NICHT enthalten: Achsen, Temperaturen, Löschen, Umbenennen.
 """
 import asyncio, base64, hashlib, html, ipaddress, json, lzma, os, re, tempfile, time
 
@@ -10,6 +12,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 OPTIONEN = os.environ.get("OPTIONEN", "/data/options.json")
+MERKER = os.environ.get("MERKER", "/data/uebertragen.json")
 QUELLE = os.environ.get(
     "QUELLE", "https://raw.githubusercontent.com/Goddydg/ha-addons/druckdateien/")
 API_PORT = int(os.environ.get("API_PORT", "10800"))
@@ -29,6 +32,8 @@ LAEUFT = {"running", "printing", "paused", "pausing", "resuming", "busy", "tunin
 auftrag = {"zustand": "leer"}
 aufgaben = []  # Verweis halten, damit die laufende Aufgabe nicht verschwindet
 sperre = asyncio.Lock()
+startsperre = asyncio.Lock()
+BEREIT = {"idle", "completed", "complete", "stopped"}
 
 
 class Fehler(Exception):
@@ -106,6 +111,28 @@ class Drucker:
                 return await self._antwort(r)
 
 
+    async def starten(self, pfad):
+        async with self.s.post(self.basis + "/v1/job/newjob/set",
+                               params={"token": self.token}, json={"file_path": pfad}) as r:
+            return await self._antwort(r)
+
+
+def gemerkt():
+    try:
+        with open(MERKER, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def merken(a):
+    alle = gemerkt()
+    alle[f"{a['ordner']}/{a['name']}"] = {"bytes": a["bytes"], "sha256": a["sha256"]}
+    with open(MERKER + ".neu", "w", encoding="utf-8") as f:
+        json.dump(alle, f)
+    os.replace(MERKER + ".neu", MERKER)
+
+
 def sitzung(gesamt=60):
     return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=gesamt, connect=8))
 
@@ -170,6 +197,7 @@ async def ausfuehren(a, schluessel):
             groesse = da[0].get("size")
             if isinstance(groesse, int) and groesse != a["bytes"]:
                 raise Fehler(f"Größe stimmt nicht: {groesse} statt {a['bytes']} Bytes")
+            merken(a)
             a["zustand"] = "fertig"
     except (Fehler, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, KeyError) as e:
         a["zustand"], a["fehler"] = "fehler", str(e) or type(e).__name__
@@ -199,6 +227,55 @@ async def senden(req):
         aufgaben.append(asyncio.create_task(ausfuehren(auftrag, schluessel)))
         del aufgaben[:-1]
     return web.json_response(auftrag, status=202)
+
+
+async def starten(req):
+    """Druck starten: {"name": ..., "sha256": ..., "bestaetigt": true}. Genau ein Versuch."""
+    try:
+        b = await req.json()
+        name, pruefsumme = b["name"], b["sha256"]
+        assert NAME.fullmatch(name) and b["bestaetigt"] is True
+    except Exception:
+        return web.json_response({"fehler": "name, sha256 und bestaetigt=true nötig"}, status=400)
+    if startsperre.locked():
+        return web.json_response({"fehler": "Es wird gerade schon gestartet"}, status=409)
+    async with startsperre:
+        try:
+            ordner = optionen().get("zielordner") or "Local"
+            pfad = f"{ordner}/{name}"
+            bekannt = gemerkt().get(pfad)
+            if not bekannt or bekannt["sha256"] != pruefsumme:
+                raise Fehler("Diese Datei kam nicht (so) über die Brücke, kein Start")
+            if auftrag["zustand"] not in ("leer", "fertig", "fehler"):
+                raise Fehler("Es läuft noch eine Übertragung, kein Start")
+            async with sitzung(60) as s:
+                d = Drucker(s)
+                st = str((await d.lesen("/printer/runningstatus") or {})
+                         .get("running_status", "unbekannt")).lower()
+                if st not in BEREIT:
+                    raise Fehler(f"Drucker ist nicht bereit ({st}), kein Start")
+                da = [e for e in await d.liste(ordner) if dateiname(e) == name]
+                if not da:
+                    raise Fehler("Datei liegt nicht mehr auf dem Drucker")
+                if isinstance(da[0].get("size"), int) and da[0]["size"] != bekannt["bytes"]:
+                    raise Fehler("Datei auf dem Drucker wurde verändert, kein Start")
+                log(f"Druckstart: {pfad}")
+                antwort = await d.starten(pfad)
+                return web.json_response({"gestartet": pfad, "antwort": antwort})
+        except asyncio.TimeoutError:
+            return web.json_response(
+                {"fehler": "Keine Antwort. Vor einem neuen Versuch /status prüfen!"}, status=504)
+        except (Fehler, aiohttp.ClientError, OSError, ValueError, KeyError) as e:
+            return web.json_response({"fehler": str(e) or type(e).__name__}, status=409)
+
+
+async def druck(_):
+    """Fortschritt des laufenden Drucks."""
+    try:
+        async with sitzung(20) as s:
+            return web.json_response(await Drucker(s).lesen("/job/currentjob"))
+    except (Fehler, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        return web.json_response({"fehler": str(e) or type(e).__name__}, status=502)
 
 
 async def stand(_):
@@ -284,7 +361,8 @@ def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", seite), web.get("/status", status), web.get("/dateien", dateien),
                   web.get("/doku", doku), web.get("/suchen", suchen),
-                  web.get("/stand", stand), web.post("/senden", senden)])
+                  web.get("/stand", stand), web.post("/senden", senden),
+                  web.post("/starten", starten), web.get("/druck", druck)])
     return a
 
 

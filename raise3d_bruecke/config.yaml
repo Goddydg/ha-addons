@@ -1,7 +1,7 @@
 name: Raise3D-Brücke
-version: "1.0.0"
+version: "1.1.0"
 slug: raise3d_bruecke
-description: Bringt fertige Druckdateien direkt auf den Raise3D-Drucker im Heimnetz (Remote Access API, Port 10800). Startet keine Drucke und ändert keine Druckerwerte.
+description: Bringt fertige Druckdateien direkt auf den Raise3D-Drucker im Heimnetz (Remote Access API, Port 10800). Startet Drucke nur nach ausdrücklicher Bestätigung und ändert keine Grundwerte.
 url: https://github.com/Goddydg/ha-addons
 arch:
   - aarch64
