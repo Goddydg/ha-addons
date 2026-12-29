@@ -314,15 +314,23 @@ BILD_JS = """async () => {
 class Fotostrom:
     """Greift jedes Foto ab, das die Seite von der RaiseCloud lädt, und merkt sich den Takt."""
     zeiten = []  # Ankunft neuer Fotos, für GET /bildtakt
+    antworten = []  # Zeit, Status, Aufnahmezeit laut Server – zeigt, wo es klemmt
     ersatz = []  # Bilder über das Auffangnetz
     abrufe = []  # alle Abrufe der Seite, auch mit unverändertem Foto
 
     def __init__(self, seite):
-        self.neu, self.letztes, self.da = None, None, asyncio.Event()
+        self.neu, self.letztes, self.da, self.erkannt = None, None, asyncio.Event(), False
         seite.on("response", lambda a: asyncio.ensure_future(self._antwort(a)))
 
     async def _antwort(self, a):
-        if a.status != 200 or not re.search(r"/printer/\d+\.jpg(\?|$)", a.url):
+        if not re.search(r"/printer/\d+\.jpg(\?|$)", a.url):
+            return
+        self.erkannt = True
+        k = a.headers
+        self.antworten[:] = self.antworten[-39:] + [
+            [round(time.time() % 1000, 1), a.status, k.get("last-modified"), k.get("age"), k.get("cache-control"),
+             a.from_service_worker]]
+        if a.status != 200:
             return
         try:
             b = await a.body()
@@ -462,7 +470,7 @@ async def rundgang(mqtt):
             bild = await strom.warten(0.5)
             if bild:
                 foto_um = time.monotonic()
-            elif time.monotonic() - foto_um > 5:
+            elif not strom.erkannt and time.monotonic() - foto_um > 5:
                 bild = strom.von_seite(await kamerabild(seite))
             if bild and (live or waechter.hell(bild)):
                 serie = None
@@ -671,7 +679,7 @@ async def bildtakt(_):
     def abstand(z):
         return [round(b - a, 1) for a, b in zip(z, z[1:])][-40:]
     return web.json_response({"neue_fotos": abstand(Fotostrom.zeiten), "abrufe": abstand(Fotostrom.abrufe),
-                              "ersatz": abstand(Fotostrom.ersatz),
+                              "ersatz": abstand(Fotostrom.ersatz), "antworten": Fotostrom.antworten,
                               "live_noch": max(0, round(live_bis - time.time()))})
 
 
