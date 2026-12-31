@@ -794,6 +794,70 @@ async def vorlage_datei(req):
         return web.json_response({"ab": ab, "b64": base64.b64encode(f.read(anzahl)).decode()})
 
 
+async def zusatz_hochladen(seite, name, pfad):
+    """Zusatzdatei (.data mit Vorschaubild) zu einer vorhandenen Druckdatei hochladen."""
+    if await zeile(seite, name).count() != 1:
+        raise Fehler("Druckdatei nicht eindeutig in der RaiseCloud gefunden")
+    await zeile(seite, name).get_by_title(name, exact=True).click()
+    fenster = seite.get_by_role("dialog").filter(has_text="File Detail")
+    await fenster.wait_for()
+    await fenster.get_by_title(name, exact=True).first.wait_for()
+    await seite.wait_for_timeout(3000)
+    feld = fenster.locator("input[type=file][accept='.data']")
+    if await feld.count() != 1:
+        raise Fehler("Feld für die Zusatzdatei nicht eindeutig gefunden")
+    async with seite.expect_response(lambda r: urlsplit(r.url).path.endswith("/file/uploadData"),
+                                     timeout=180000) as warte:
+        await feld.set_input_files(pfad)
+    antwort = await (await warte.value).text()
+    await seite.wait_for_timeout(6000)
+    bild = await fenster.locator("img[ng-src]").evaluate_all("l => l.map(e => e.getAttribute('ng-src'))")
+    return {"antwort": antwort[:500], "bild": bild, "text": " ".join((await fenster.inner_text()).split())[:600]}
+
+
+async def zusatz_ausfuehren(a, schluessel):
+    ordner = tempfile.mkdtemp()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
+            async with s.get(QUELLE + a["paket"], allow_redirects=False) as r:
+                if r.status != 200:
+                    raise Fehler(f"Datei nicht abholbar (HTTP {r.status})")
+                roh = await r.content.read(20_000_000)
+        dname = a["name"][:-6] + ".data"
+        try:
+            daten = lzma.decompress(AESGCM(schluessel).decrypt(roh[:12], roh[12:], dname.encode()))
+        except Exception:
+            raise Fehler("Schlüssel passt nicht oder Datei ist beschädigt")
+        if not daten.startswith(b"IDEA - PRINTDATA") or len(daten) > 20_000_000:
+            raise Fehler("Keine gültige Zusatzdatei")
+        pfad = os.path.join(ordner, dname)
+        with open(pfad, "wb") as f:
+            f.write(daten)
+        async with raisecloud() as seite:
+            a["ergebnis"] = await zusatz_hochladen(seite, a["name"], pfad)
+        a["zustand"] = "fertig"
+    except (Fehler, BrowserFehler, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        a["zustand"], a["fehler"] = "fehler", kurz(e)
+    except Exception as e:
+        a["zustand"], a["fehler"] = "fehler", f"Unerwartet: {type(e).__name__}"
+    finally:
+        shutil.rmtree(ordner, ignore_errors=True)
+    log(f"Zusatzdatei {a['name']}: {a['zustand']} {a.get('fehler', '')}")
+
+
+async def zusatz(req):
+    """{"name": Druckdatei, "paket", "schluessel"}: Zusatzdatei zu einer Datei dieser Brücke."""
+    try:
+        b = await req.json()
+        name, paket = b["name"], b["paket"]
+        schluessel = base64.b64decode(b["schluessel"], validate=True)
+        assert name in gemerkt() and PAKET.fullmatch(paket) and len(schluessel) == 32
+    except Exception:
+        return web.json_response({"fehler": "name, paket oder schluessel ungültig"}, status=400)
+    return beginne({"art": "zusatz", "zustand": "läuft", "name": name, "paket": paket},
+                   lambda a: zusatz_ausfuehren(a, schluessel))
+
+
 async def senden(req):
     try:
         b = await req.json()
@@ -925,7 +989,7 @@ def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
-                  web.post("/vorlage", vorlage), web.get("/vorlage", vorlage_datei),
+                  web.post("/zusatz", zusatz), web.post("/vorlage", vorlage), web.get("/vorlage", vorlage_datei),
                   web.post("/dauer", dauer), web.post("/pruefung", pruefung),
                   web.post("/foto", foto), web.get("/bildtakt", bildtakt)])
     a.cleanup_ctx.append(beobachter)

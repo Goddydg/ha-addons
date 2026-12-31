@@ -15,6 +15,10 @@ Abgelehnt werden Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen un
 `POST /vorlage` mit `name` öffnet eine vorhandene Druckdatei in der RaiseCloud und lädt sie herunter, `GET /vorlage`
 listet die geholten Dateien und gibt sie stückweise aus. Ändert in der RaiseCloud nichts.
 
+## Zusatzdatei (.data) mit Vorschaubild
+`POST /zusatz` mit `name` (Druckdatei), `paket` und `schluessel` (gepackt wie die Druckdatei) lädt sie über „Upload .data
+File“ zur schon übertragenen Druckdatei hoch. Die Druckzeit liest die RaiseCloud aus `;Print Time:` in der Druckdatei.
+
 ## Druck starten
 `POST /starten` mit `name`, `sha256` (aus `/stand`) und `bestaetigt: true`. Nur nach dem Ja des Besitzers zu genau
 diesem Druck (Platte frei und sauber, Material geladen). Drucker muss auf „Standby“ stehen.
