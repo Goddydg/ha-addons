@@ -13,9 +13,10 @@ Abgelehnt werden Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen un
 
 ## Druck starten
 `POST /starten` mit `name`, `sha256` (aus `/stand`) und `bestaetigt: true`. Nur nach dem Ja des Besitzers zu genau
-diesem Druck (Platte frei und sauber, Material geladen, „Receive Job“ an). Drucker muss auf „Standby“ stehen.
+diesem Druck (Platte frei und sauber, Material geladen). Drucker muss auf „Standby“ stehen.
 `probe: true` statt `bestaetigt` geht alles durch, drückt den Startknopf aber nicht. Kein automatischer zweiter Versuch.
-`GET /status` zeigt die Druckerübersicht.
+„Receive Job“ schaltet die App danach selbst ein, aber nur, wenn der Drucker bereit ist und allein dieser Auftrag wartet
+(Ergebnis in `/stand` unter `receive_job`). `GET /status` zeigt die Druckerübersicht samt Schalterstand.
 
 ## Status und Kamera in Home Assistant
 Die App liest beim Drucken alle 3 Minuten, sonst einmal pro Stunde Status und Kamerabild und meldet beides per MQTT

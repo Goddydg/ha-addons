@@ -399,6 +399,59 @@ async def licht_schalten(seite, soll):
     raise Fehler("Licht im Druckraum hat nicht reagiert")
 
 
+# Schalter „Receive Job“ auf der Druckerseite: "an", "aus" oder null, wenn nicht eindeutig.
+# Kleinstes Element mit der Beschriftung und genau einem Umschalter (bootstrap-switch).
+EMPFANG_JS = r"""() => {
+  document.querySelectorAll('[data-empfang]').forEach(e => e.removeAttribute('data-empfang'));
+  const sichtbar = e => e.getClientRects().length > 0;
+  const k = [...document.querySelectorAll('div,section,li')].filter(e => sichtbar(e) &&
+    /Receive Job/.test(e.textContent) && e.querySelector('input[type=checkbox]'));
+  if (!k.length) return null;
+  const f = k.filter(e => !k.some(x => x !== e && e.contains(x)));
+  if (f.length !== 1) return null;
+  const i = f[0].querySelectorAll('input[type=checkbox]');
+  if (i.length !== 1) return null;
+  const h = i[0].closest('.bootstrap-switch') || i[0].parentElement;
+  const an = h.classList.contains('bootstrap-switch-on'), aus = h.classList.contains('bootstrap-switch-off');
+  if ((an || aus) && (an === aus || an !== i[0].checked)) return null;
+  if (!sichtbar(h)) return null;
+  h.setAttribute('data-empfang', '1');
+  return i[0].checked ? 'an' : 'aus';
+}"""
+
+
+async def empfang_einschalten(seite, name, drucker):
+    """„Receive Job“ für genau den eben angelegten Auftrag einschalten. Klickt höchstens einmal."""
+    await druckerseite(seite, drucker)
+    text = " ".join((await seite.locator("body").inner_text()).split())
+    stand = auswerten(text, drucker)["status"]
+    if stand in AKTIV:
+        return "war schon an" if name in text else "Drucker arbeitet bereits, nichts geschaltet"
+    if stand != "Bereit":
+        raise Fehler(f"Auftrag angelegt, aber der Drucker meldet „{stand}“: Receive Job nicht geschaltet")
+    # Wartet noch ein anderer Auftrag, könnte der falsche losfahren. Die Liste lädt etwas nach.
+    for _ in range(10):
+        anzahl = re.search(r"Total records:\s*(\d+)", text)
+        if anzahl and name in text:
+            break
+        await seite.wait_for_timeout(1000)
+        text = " ".join((await seite.locator("body").inner_text()).split())
+    if name not in text or not anzahl or anzahl[1] != "1":
+        raise Fehler("Auftrag angelegt, aber die Warteschlange ist nicht eindeutig: Receive Job nicht geschaltet")
+    ist = await seite.evaluate(EMPFANG_JS)
+    if ist is None:
+        raise Fehler("Auftrag angelegt, aber der Schalter Receive Job wurde nicht eindeutig gefunden")
+    if ist == "an":
+        return "war schon an"
+    await seite.locator("[data-empfang]").click()
+    for _ in range(20):
+        await seite.wait_for_timeout(500)
+        if await seite.evaluate(EMPFANG_JS) == "an":
+            log(f"Receive Job eingeschaltet für {name}")
+            return "eingeschaltet"
+    raise Fehler("Auftrag angelegt, aber Receive Job hat nicht reagiert")
+
+
 async def beleuchtetes_foto(seite, mqtt):
     """Foto für die Sichtprüfung. War das Licht aus, ist es danach wieder aus."""
     war = await seite.evaluate(LAMPE_JS)
@@ -601,10 +654,13 @@ async def ausfuehren(a, schluessel):
 
 async def starten_ausfuehren(a, probe):
     global bald_bis
+    drucker = optionen().get("drucker") or "Raise3D Pro3"
     try:
         async with raisecloud() as seite:
             a["ergebnis"] = await druck_starten(
-                seite, a["name"], optionen().get("drucker") or "Raise3D Pro3", probe)
+                seite, a["name"], drucker, probe)
+            if not probe:
+                a["ergebnis"]["receive_job"] = await empfang_einschalten(seite, a["name"], drucker)
         a["zustand"] = "fertig"
         if not probe:
             bald_bis = time.time() + 1800
@@ -669,7 +725,8 @@ async def status(_):
             text = " ".join((await seite.locator("body").inner_text()).split())
             w = auswerten(text, drucker)
             fertigstellung(w, datetime.now(ZONE))
-            return web.json_response({"werte": w, "licht": await seite.evaluate(LAMPE_JS), "text": text[:2500]})
+            return web.json_response({"werte": w, "licht": await seite.evaluate(LAMPE_JS),
+                                      "receive_job": await seite.evaluate(EMPFANG_JS), "text": text[:2500]})
     except (Fehler, BrowserFehler, OSError, ValueError) as e:
         return web.json_response({"fehler": kurz(e)}, status=502)
 
