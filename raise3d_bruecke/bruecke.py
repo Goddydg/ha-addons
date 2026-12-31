@@ -726,6 +726,33 @@ async def vorlage_lesen(seite, name):
             pass
     with open(os.path.join(VORLAGE, "netz.json"), "w", encoding="utf-8") as f:
         json.dump(netz, f, ensure_ascii=False)
+    # Druckdatei über den Link, den die RaiseCloud für die eigene Datei selbst ausgibt
+    for n in netz:
+        if n["adresse"].endswith("/file/find"):
+            link = (json.loads(n["text"]).get("data") or {}).get("aws_url") or ""
+            if urlsplit(link).scheme == "https" and urlsplit(link).netloc.endswith("amazonaws.com"):
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
+                    async with s.get(link) as r:
+                        if r.status == 200:
+                            with open(os.path.join(VORLAGE, "vorlage.gcode"), "wb") as f:
+                                async for teil in r.content.iter_chunked(1 << 16):
+                                    f.write(teil)
+                            dateien.append("vorlage.gcode")
+            break
+    # Wie die Seite eine .data-Datei hochlädt (Ausschnitte aus ihrem eigenen Skript)
+    stellen = await seite.evaluate("""async () => {
+        const aus = [];
+        for (const e of document.querySelectorAll('script[src]')) {
+            if (new URL(e.src).host !== location.host) continue;
+            const t = await (await fetch(e.src)).text();
+            let i = -1;
+            while ((i = t.indexOf('uploadData', i + 1)) >= 0 && aus.length < 12)
+                aus.push({skript: new URL(e.src).pathname, text: t.slice(Math.max(0, i - 300), i + 3500)});
+        }
+        return aus;
+    }""")
+    with open(os.path.join(VORLAGE, "skript.json"), "w", encoding="utf-8") as f:
+        json.dump(stellen, f, ensure_ascii=False)
     return {"text": " ".join(text.split())[:1500], "knoepfe": await knoepfe.count(), "dateien": dateien}
 
 
@@ -734,7 +761,7 @@ async def vorlage_ausfuehren(a):
         async with raisecloud() as seite:
             a["ergebnis"] = await vorlage_lesen(seite, a["name"])
         a["zustand"] = "fertig"
-    except (Fehler, BrowserFehler, OSError, ValueError) as e:
+    except (Fehler, BrowserFehler, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
         a["zustand"], a["fehler"] = "fehler", kurz(e)
     except Exception as e:
         a["zustand"], a["fehler"] = "fehler", f"Unerwartet: {type(e).__name__}"
