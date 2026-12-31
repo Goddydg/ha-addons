@@ -1,5 +1,5 @@
 name: Raise3D-Brücke
-version: "2.6.0"
+version: "2.6.1"
 slug: raise3d_bruecke
 description: Lädt geprüfte Druckdateien in die eigene RaiseCloud hoch. Startet Drucke nur nach ausdrücklicher Bestätigung und ändert keine Grundwerte.
 url: https://github.com/Goddydg/ha-addons

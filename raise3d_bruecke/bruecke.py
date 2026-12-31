@@ -822,7 +822,7 @@ async def zusatz_ausfuehren(a, schluessel):
             async with s.get(QUELLE + a["paket"], allow_redirects=False) as r:
                 if r.status != 200:
                     raise Fehler(f"Datei nicht abholbar (HTTP {r.status})")
-                roh = await r.content.read(20_000_000)
+                roh = await r.read()
         dname = a["name"][:-6] + ".data"
         try:
             daten = lzma.decompress(AESGCM(schluessel).decrypt(roh[:12], roh[12:], dname.encode()))
