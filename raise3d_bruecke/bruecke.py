@@ -682,6 +682,91 @@ def beginne(neu, aufgabe):
     return web.json_response(neu, status=202)
 
 
+VORLAGE = os.environ.get("VORLAGE", "/data/vorlage")
+
+
+async def vorlage_lesen(seite, name):
+    """Details einer vorhandenen Druckdatei ansehen und sie herunterladen. Ändert nichts."""
+    if await zeile(seite, name).count() < 1:
+        raise Fehler("Datei nicht in der RaiseCloud gefunden")
+    shutil.rmtree(VORLAGE, ignore_errors=True)
+    os.makedirs(VORLAGE)
+    antworten, downloads, dateien = [], [], []
+
+    def merke(r):
+        if r.request.resource_type in ("xhr", "fetch"):
+            antworten.append(r)
+    seite.on("response", merke)
+    seite.on("download", downloads.append)
+    await zeile(seite, name).first.get_by_title(name, exact=True).first.click()
+    fenster = seite.get_by_role("dialog").filter(has_text="File Detail")
+    await fenster.wait_for()
+    await seite.wait_for_timeout(6000)
+    text = await fenster.inner_text()
+    with open(os.path.join(VORLAGE, "fenster.html"), "w", encoding="utf-8") as f:
+        f.write(await fenster.inner_html())
+    knoepfe = fenster.get_by_text(re.compile(r"^\s*Download", re.I)).filter(visible=True)
+    for i in range(min(await knoepfe.count(), 3)):
+        vorher = len(downloads)
+        await knoepfe.nth(i).click()
+        for _ in range(20):
+            await seite.wait_for_timeout(1000)
+            if len(downloads) > vorher:
+                break
+    await seite.wait_for_timeout(4000)
+    for n, d in enumerate(downloads):
+        ziel = f"{n}_" + re.sub(r"[^A-Za-z0-9._-]", "_", d.suggested_filename)[-80:]
+        await d.save_as(os.path.join(VORLAGE, ziel))
+        dateien.append(ziel)
+    netz = []
+    for r in antworten:
+        try:
+            netz.append({"adresse": urlsplit(r.url).path, "status": r.status, "text": (await r.text())[:20000]})
+        except BrowserFehler:
+            pass
+    with open(os.path.join(VORLAGE, "netz.json"), "w", encoding="utf-8") as f:
+        json.dump(netz, f, ensure_ascii=False)
+    return {"text": " ".join(text.split())[:1500], "knoepfe": await knoepfe.count(), "dateien": dateien}
+
+
+async def vorlage_ausfuehren(a):
+    try:
+        async with raisecloud() as seite:
+            a["ergebnis"] = await vorlage_lesen(seite, a["name"])
+        a["zustand"] = "fertig"
+    except (Fehler, BrowserFehler, OSError, ValueError) as e:
+        a["zustand"], a["fehler"] = "fehler", kurz(e)
+    except Exception as e:
+        a["zustand"], a["fehler"] = "fehler", f"Unerwartet: {type(e).__name__}"
+    log(f"Vorlage {a['name']}: {a['zustand']} {a.get('fehler', '')}")
+
+
+async def vorlage(req):
+    """POST {"name"}: Details und Dateien eines eigenen Drucks aus der RaiseCloud holen (nur lesen)."""
+    try:
+        name = (await req.json())["name"]
+        assert isinstance(name, str) and 0 < len(name) < 200
+    except Exception:
+        return web.json_response({"fehler": "name fehlt"}, status=400)
+    return beginne({"art": "vorlage", "zustand": "läuft", "name": name}, vorlage_ausfuehren)
+
+
+async def vorlage_datei(req):
+    """GET ?datei=NAME&ab=0&anzahl=60000: Stück einer geholten Datei, ohne datei die Liste."""
+    alle = sorted(os.listdir(VORLAGE)) if os.path.isdir(VORLAGE) else []
+    datei = req.query.get("datei")
+    if datei is None:
+        return web.json_response({n: os.path.getsize(os.path.join(VORLAGE, n)) for n in alle})
+    try:
+        ab, anzahl = max(0, int(req.query.get("ab", 0))), min(400000, int(req.query.get("anzahl", 60000)))
+        assert datei in alle
+    except (ValueError, AssertionError):
+        return web.json_response({"fehler": "datei, ab oder anzahl ungültig"}, status=400)
+    with open(os.path.join(VORLAGE, datei), "rb") as f:
+        f.seek(ab)
+        return web.json_response({"ab": ab, "b64": base64.b64encode(f.read(anzahl)).decode()})
+
+
 async def senden(req):
     try:
         b = await req.json()
@@ -813,6 +898,7 @@ def app():
     a = web.Application(middlewares=[nur_ha])
     a.add_routes([web.get("/", uebersicht), web.get("/status", status), web.get("/stand", stand),
                   web.post("/senden", senden), web.post("/starten", starten),
+                  web.post("/vorlage", vorlage), web.get("/vorlage", vorlage_datei),
                   web.post("/dauer", dauer), web.post("/pruefung", pruefung),
                   web.post("/foto", foto), web.get("/bildtakt", bildtakt)])
     a.cleanup_ctx.append(beobachter)

@@ -11,6 +11,10 @@ RaiseCloud online sein, das Netz ist egal. Löscht nichts und ändert keine Grun
 Danach das Paket vom Branch löschen. Jede Datei braucht einen neuen Namen.
 Abgelehnt werden Dateien mit M201/M203/M204/M205/M500 und ähnlichen Befehlen und alles über 200 MB.
 
+## Vorlage ansehen
+`POST /vorlage` mit `name` öffnet eine vorhandene Druckdatei in der RaiseCloud und lädt sie herunter, `GET /vorlage`
+listet die geholten Dateien und gibt sie stückweise aus. Ändert in der RaiseCloud nichts.
+
 ## Druck starten
 `POST /starten` mit `name`, `sha256` (aus `/stand`) und `bestaetigt: true`. Nur nach dem Ja des Besitzers zu genau
 diesem Druck (Platte frei und sauber, Material geladen). Drucker muss auf „Standby“ stehen.
