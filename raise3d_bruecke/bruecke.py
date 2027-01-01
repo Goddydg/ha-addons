@@ -423,8 +423,14 @@ EMPFANG_JS = r"""() => {
 async def empfang_einschalten(seite, name, drucker):
     """„Receive Job“ für genau den eben angelegten Auftrag einschalten. Klickt höchstens einmal."""
     await druckerseite(seite, drucker)
-    text = " ".join((await seite.locator("body").inner_text()).split())
-    stand = auswerten(text, drucker)["status"]
+    # Beim Wechsel von „bereit“ auf „druckt“ fehlt der Status kurz: bis zu 15 s lang erneut nachsehen.
+    for versuch in range(16):
+        text = " ".join((await seite.locator("body").inner_text()).split())
+        stand = auswerten(text, drucker)["status"]
+        if stand:
+            break
+        if versuch < 15:
+            await seite.wait_for_timeout(1000)
     if stand in AKTIV:
         return "war schon an" if name in text else "Drucker arbeitet bereits, nichts geschaltet"
     if stand != "Bereit":
